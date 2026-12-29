@@ -1,0 +1,580 @@
+Preselection for the output layer ("shortlist"), copied from our local ds4 build (branch tq2-all, e27b932).
+MIT License, Copyright (c) 2026 The ds4.c authors, (c) 2023-2026 The ggml authors.
+For reading only: it does not compile outside ds4. What it does and what to change for the RX 9060 XT: GUIDE.md, section 5.5.
+
+Parts:
+1. Limits and margin (C)
+2. The 2-bit copy: rotation, rounding, error of each row (C)
+3. Choosing the word from the list, and when the list is not enough (C)
+4. The passes for each word (Objective-C)
+5. The kernels (Metal)
+
+===== 1. ds4.c, lines 65326-65356 =====
+    ds4_gpu_tensor *draft_codes;    /* borrowed from the engine: 4-bit output head, or NULL */
+    ds4_gpu_tensor *draft_scales;
+    /* Output head shortlists, see m5_shortlist_build. */
+    ds4_gpu_tensor *short_codes;    /* borrowed from the engine: 2-bit output head, or NULL */
+    ds4_gpu_tensor *short_rows;
+    ds4_gpu_tensor *head_x;         /* [3, E] input rows of the last shortlist, for the full head on demand */
+    ds4_gpu_tensor *short_scratch;  /* [3, E + 4 + V / 16] */
+    ds4_gpu_tensor *short_count[2]; /* pass and draft: [3, 4] */
+    ds4_gpu_tensor *short_ids[2];   /* [3, M5_SHORT_CAP] */
+    ds4_gpu_tensor *short_vals[2];
+    bool            short_next;     /* the next pass may leave a shortlist down to short_reach below the maximum */
+    float           short_reach;
+    uint32_t        short_n;        /* rows whose logits are a shortlist only, 0 when logits holds them all */
+    uint64_t        short_check[5]; /* DS4_M5_HEAD_CHECK=1: rows, needed logits, missing, wrong bits, full passes */
+    /* The state after rows 0 and 1 of a verification pass; the second only if it can have three rows. */
+    ds4_gpu_tensor *mtp_snap_gdp_state[2][DS4_MAX_LAYER];
+    ds4_gpu_tensor *mtp_snap_gdp_q_hist[2][DS4_MAX_LAYER];
+    ds4_gpu_tensor *mtp_snap_gdp_k_hist[2][DS4_MAX_LAYER];
+    ds4_gpu_tensor *mtp_snap_gdp_v_hist[2][DS4_MAX_LAYER];
+    bool            mtp_three_rows;
+    bool            mtp_state_swapped;
+    uint32_t        mtp_h_rows;
+} ds4_m5_gpu_graph;
+
+/* Entries per shortlist; its margin in deviations of the approximate logits,
+ * whose errors are close to normal; the largest reach it is used for. */
+enum { M5_SHORT_CAP = 4096 };
+#define M5_SHORT_MARGIN 7.0f
+#define M5_SHORT_REACH 8.0f
+#define M5_DRAFT_REACH 4.0f /* for the probability of a draft */
+#define M5_H_DRAFT UINT32_MAX
+
+===== 2. ds4.c, lines 78051-78150 =====
+/* The sign flips of kernel_m5_shortlist_turn. */
+static bool m5_shortlist_sign(uint32_t i) {
+    i *= 0x9e3779b1u; i ^= i >> 15; i *= 0x85ebca77u; i ^= i >> 13;
+    return i >> 31;
+}
+
+/* The orthogonal map of kernel_m5_shortlist_turn, in place on 3072 values. */
+static void m5_shortlist_turn(float *v) {
+    for (uint32_t b = 0; b < 3; b++, v += 1024) {
+        for (uint32_t i = 0; i < 1024; i++) if (m5_shortlist_sign(b * 1024u + i)) v[i] = -v[i];
+        for (uint32_t s = 1; s < 1024; s <<= 1)
+            for (uint32_t i = 0; i < 1024; i += 2 * s)
+                for (uint32_t j = i; j < i + s; j++) {
+                    const float x = v[j], y = v[j + s];
+                    v[j] = x + y;
+                    v[j + s] = x - y;
+                }
+    }
+    v -= 3072;
+    for (uint32_t i = 0; i < 1024; i++) {
+        const float a = v[i] / 32.0f, b = v[i + 1024] / 32.0f, c = v[i + 2048] / 32.0f;
+        const float mean = (a + b + c) * (2.0f / 3.0f);
+        v[i] = a - mean;
+        v[i + 1024] = b - mean;
+        v[i + 2048] = c - mean;
+    }
+}
+
+typedef struct {
+    const uint8_t *src;  /* Q8_0 [rows][3072] */
+    uint8_t *codes;      /* [rows / 16][768][16] */
+    float *scale, *dev;  /* [rows] */
+} m5_shortlist_ctx;
+
+static void m5_shortlist_worker(void *vctx, uint64_t row0, uint64_t row1) {
+    const m5_shortlist_ctx *c = vctx;
+    for (uint64_t r = row0; r < row1; r++) {
+        float w[3072];
+        const uint8_t *src = c->src + r * 96u * 34u;
+        for (uint32_t b = 0; b < 96; b++, src += 34) {
+            uint16_t d;
+            memcpy(&d, src, sizeof(d));
+            for (uint32_t i = 0; i < 32; i++) w[b * 32u + i] = f16_to_f32(d) * (float)(int8_t)src[2 + i];
+        }
+        m5_shortlist_turn(w);
+        double ww = 0.0, wq = 0.0, qq = 0.0;
+        for (uint32_t i = 0; i < 3072; i++) ww += (double)w[i] * w[i];
+        /* The turned weights are close to normal: levels -3, -1, 1, 3 at half
+         * the best step for that. The scale makes the estimate unbiased, also
+         * for an x along the row. */
+        const float inv = ww > 0.0 ? (float)(1.0 / (0.996 * sqrt(ww / 3072.0))) : 0.0f;
+        uint8_t *out = c->codes + (r / 16u) * 768u * 16u + r % 16u;
+        for (uint32_t i = 0; i < 3072; i += 4) {
+            uint8_t byte = 0;
+            for (uint32_t k = 0; k < 4; k++) {
+                const float v = w[i + k] * inv;
+                const int q = v < -1.0f ? 0 : v < 0.0f ? 1 : v < 1.0f ? 2 : 3, level = 2 * q - 3;
+                byte |= (uint8_t)(q << (2 * k));
+                wq += (double)w[i + k] * level;
+                qq += level * level;
+            }
+            out[i * 4u] = byte;
+        }
+        const double scale = ww > 0.0 ? ww / wq : 0.0;
+        const double err = scale * scale * qq - ww; /* |scale * q - w|^2, as scale * wq = ww */
+        c->scale[r] = (float)scale;
+        c->dev[r] = err > 0.0 ? (float)sqrt(err) : 0.0f;
+    }
+}
+
+/* Sampling needs the logits near the maximum only, yet the output head is the
+ * largest read of a token. A 2-bit copy screens all rows and the full head
+ * scores those that can matter (ds4_gpu_m5_shortlist_tensor), M5_SHORT_MARGIN
+ * deviations of the copy's error below the bound. Every other reader of the
+ * logits gets the full head (mistral5_read_greedy_logits). */
+static void m5_shortlist_build(ds4_engine *e) {
+    if (e->m5_short_codes || !m5_shortlist_bytes(e)) return;
+    const ds4_tensor *o = e->weights.output;
+    const uint64_t V = o->dim[1];
+    if (!ds4_gpu_m5_shortlist_usable((uint32_t)o->dim[0], (uint32_t)V)) {
+        fprintf(stderr, "ds4: this GPU cannot run the output head shortlist; every token reads the full head\n");
+        return;
+    }
+    const double t0 = m5_now_ms();
+    ds4_gpu_tensor *codes = ds4_gpu_tensor_alloc(V * 768u), *rows = ds4_gpu_tensor_alloc(V * 2u * sizeof(float));
+    float *scale = rows ? ds4_gpu_tensor_contents(rows) : NULL;
+    m5_shortlist_ctx c = { tensor_data(&e->model, o), codes ? ds4_gpu_tensor_contents(codes) : NULL,
+                           scale, scale ? scale + V : NULL };
+    if (!c.codes || !c.scale) {
+        ds4_gpu_tensor_free(codes);
+        ds4_gpu_tensor_free(rows);
+        fprintf(stderr, "ds4: no memory for the 2-bit output head; every token reads the full one\n");
+        return;
+    }
+    ds4_parallel_for(V, m5_shortlist_worker, &c);
+    e->m5_short_codes = codes;
+    e->m5_short_rows = rows;
+    fprintf(stderr, "ds4: Mistral 5 2-bit output head: %.2f GiB in %.2f s\n",
+            ds4_bytes_to_gib(m5_shortlist_bytes(e)), (m5_now_ms() - t0) / 1000.0);
+}
+
+===== 3. ds4.c, lines 77228-77316 =====
+#endif
+
+/* The full head for n rows from row on, of a pass that left shortlists. */
+static bool m5_graph_full_head(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t row, uint32_t n) {
+    const uint64_t E = DS4_N_EMBD, V = DS4_N_VOCAB, f = sizeof(float);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_view(g->head_x, row * E * f, n * E * f);
+    ds4_gpu_tensor *out = ds4_gpu_tensor_view(g->logits, row * V * f, n * V * f);
+    ds4_gpu_tensor *top = ds4_gpu_tensor_view(g->argmax_id, row * f, n * f);
+    bool ok = x && out && top && ds4_gpu_begin_commands() != 0;
+    if (ok) {
+        ok = m5_graph_dense_mm(out, m, w->output, x, n) &&
+             ds4_gpu_indexer_topk_tensor(top, out, DS4_N_VOCAB, n, 1u) != 0;
+        if (!ds4_gpu_end_commands()) ok = false;
+    }
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(top);
+    return ok;
+}
+
+/* The best row of a list, the first of equals. */
+static int32_t m5_shortlist_top(const ds4_m5_gpu_graph *g, int list, uint32_t row) {
+    const uint32_t n = ((const uint32_t *)ds4_gpu_tensor_contents(g->short_count[list]))[row * 4u];
+    const int32_t *ids = (const int32_t *)ds4_gpu_tensor_contents(g->short_ids[list]) + row * M5_SHORT_CAP;
+    const float *vals = (const float *)ds4_gpu_tensor_contents(g->short_vals[list]) + row * M5_SHORT_CAP;
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < n; i++) if (vals[i] > vals[best]) best = i;
+    return ids[best];
+}
+
+/* How far below the maximum a logit can matter to sample_top_p_min_p, or -1
+ * when a shortlist does not serve these settings. */
+static float m5_sample_reach(float temperature, int top_k, float top_p, float min_p) {
+    if (temperature <= 0.0f) return 0.0f;
+#if defined(__APPLE__) && defined(__ARM_NEON)
+    float reject_scaled;
+    if (top_k > 0 || (top_p > 0.0f && top_p < 1.0f) ||
+        !sample_fast_min_p_reject(temperature, min_p, &reject_scaled)) return -1.0f;
+    const float reach = temperature * -reject_scaled * 1.0001f + 0.01f;
+    return reach <= M5_SHORT_REACH ? reach : -1.0f;
+#else
+    (void)top_k; (void)top_p; (void)min_p;
+    return -1.0f;
+#endif
+}
+
+/* sample_top_p_min_p on a shortlist: the same token and RNG state as on all
+ * logits. False when it needs more than the list has. */
+static bool m5_shortlist_sample(const ds4_m5_gpu_graph *g, uint32_t row, float temperature, float min_p,
+                                uint64_t *rng, int *token) {
+    if (!m5_shortlist_usable(g, 0, row)) return false;
+    if (temperature <= 0.0f) {
+        *token = m5_shortlist_top(g, 0, row);
+        return true;
+    }
+#if defined(__APPLE__) && defined(__ARM_NEON)
+    const uint32_t *count = (const uint32_t *)ds4_gpu_tensor_contents(g->short_count[0]) + row * 4u;
+    const int32_t *all_ids = (const int32_t *)ds4_gpu_tensor_contents(g->short_ids[0]) + row * M5_SHORT_CAP;
+    const float *all = (const float *)ds4_gpu_tensor_contents(g->short_vals[0]) + row * M5_SHORT_CAP;
+    float reject_scaled, bound, top = all[0];
+    if (!sample_fast_min_p_reject(temperature, min_p, &reject_scaled)) return false;
+    for (uint32_t i = 1; i < count[0]; i++) if (all[i] > top) top = all[i];
+    const float cut = sample_fast_min_p_cut(top, temperature, reject_scaled);
+    memcpy(&bound, &count[3], sizeof(bound));
+    if (!(cut >= bound)) return false;
+    int ids[M5_SHORT_CAP];
+    float vals[M5_SHORT_CAP];
+    uint32_t n = 0, blocks = 0;
+    int32_t block = -1;
+    for (uint32_t i = 0; i < count[0]; i++) {
+        if (!(all[i] > cut)) continue;
+        if (all_ids[i] / 16 != block) { block = all_ids[i] / 16; blocks++; }
+        ids[n] = all_ids[i];
+        vals[n++] = all[i];
+    }
+    /* Beyond this sample_fast_min_p leaves the draw to the general path. */
+    if (blocks * 16u + 16u > SAMPLE_FAST_MIN_P_CAP) return false;
+    if (!sample_fast_min_p_draw(ids, vals, n, top, temperature, min_p, reject_scaled, rng, token)) return false;
+    if (*token < 0) *token = m5_shortlist_top(g, 0, row);
+    return true;
+#else
+    (void)min_p; (void)rng;
+    return false;
+#endif
+}
+
+static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, uint32_t n_tokens, bool all_logits,
+                                       float *logits_out, int32_t *argmax_out) {
+
+===== 4. ds4_metal.m, lines 57618-57722 =====
+/* The rows of the Q8_0 head whose logit can lie within reach of the maximum, for one
+ * to three rows of x: count[t] = {entries, 1, 1, bound}, ids and logits [t][cap] in any
+ * order, with the bits of the full product. More entries than cap mean that the list
+ * is incomplete. codes and rows are the 2-bit copy (m5_shortlist_build). scratch
+ * holds n_rows * (in_dim + 4 + out_dim / 16) floats, approx n_rows * out_dim. */
+int ds4_gpu_m5_shortlist_tensor(
+        ds4_gpu_tensor *count, ds4_gpu_tensor *ids, ds4_gpu_tensor *logits,
+        ds4_gpu_tensor *scratch, ds4_gpu_tensor *approx,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *codes, const ds4_gpu_tensor *rows,
+        const void *model_map, uint64_t model_size, uint64_t head_offset,
+        uint32_t in_dim, uint32_t out_dim, uint32_t n_rows, uint32_t cap, float reach, float margin) {
+    if (in_dim != 3072u || !out_dim || out_dim % 16u || !n_rows || n_rows > 3u || !cap) return 0;
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    struct { uint32_t in_dim, out_dim, cap; float reach, margin; } args = { in_dim, out_dim, cap, reach, margin };
+    const uint64_t head_bytes = (uint64_t)out_dim * (in_dim / 32u) * 34u, f = sizeof(float);
+    qwen4_bind bx, bt, bc, br, ba, bn, bi, bl, bw;
+    if (!qwen4_bind_tensor(&bx, x, n_rows * in_dim * f, "m5 shortlist x") ||
+        !qwen4_bind_tensor(&bt, scratch, n_rows * (in_dim + 4u + out_dim / 16u) * f, "m5 shortlist scratch") ||
+        !qwen4_bind_tensor(&bc, codes, (uint64_t)out_dim * in_dim / 4u, "m5 shortlist codes") ||
+        !qwen4_bind_tensor(&br, rows, out_dim * 2u * f, "m5 shortlist rows") ||
+        !qwen4_bind_tensor(&ba, approx, (uint64_t)n_rows * out_dim * f, "m5 shortlist approx") ||
+        !qwen4_bind_tensor(&bn, count, n_rows * 4u * f, "m5 shortlist count") ||
+        !qwen4_bind_tensor(&bi, ids, (uint64_t)n_rows * cap * f, "m5 shortlist ids") ||
+        !qwen4_bind_tensor(&bl, logits, (uint64_t)n_rows * cap * f, "m5 shortlist logits") ||
+        !qwen4_bind_weight(&bw, model_map, model_size, head_offset, head_bytes, "m5 shortlist head")) return 0;
+    const qwen4_bind bm = { bt.buf, bt.off + n_rows * (in_dim + 4u) * f }; /* the largest of each 16 rows */
+    @autoreleasepool {
+        if (!m5_shortlist_kernels() || (n_rows == 3u && !m5_shortlist_screen3())) return 0;
+        ds4_gpu_q8_0_matvec_args score_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
+        ds4_gpu_mul_mv_ext_args score2_args = ds4_gpu_make_mv_ext_args(in_dim, out_dim, 1, 34, (in_dim / 32u) * 34u);
+        score_args.ne0 = score2_args.ne0 = (int32_t)cap;
+        id<MTLComputePipelineState> score = m5_shortlist_score_kernel(in_dim, out_dim, n_rows);
+        if (!score) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+#define M5_SHORTLIST_ENC(k) \
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb); \
+        [enc setComputePipelineState:g_m5_pipelines[k]]; \
+        [enc setBytes:&args length:sizeof(args) atIndex:0]
+#define M5_SHORTLIST_BIND(b, i) [enc setBuffer:(b).buf offset:(b).off atIndex:(i)]
+        {
+            M5_SHORTLIST_ENC(M5_K_SHORTLIST_TURN);
+            M5_SHORTLIST_BIND(bx, 1);
+            M5_SHORTLIST_BIND(bt, 2);
+            [enc setThreadgroupMemoryLength:in_dim * sizeof(float) atIndex:0];
+            [enc setThreadgroupMemoryLength:8u * 2u * sizeof(float) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+        {
+            M5_SHORTLIST_ENC(n_rows == 1u ? M5_K_SHORTLIST_SCREEN1 : n_rows == 2u ? M5_K_SHORTLIST_SCREEN2 : M5_K_SHORTLIST_SCREEN3);
+            M5_SHORTLIST_BIND(bt, 1);
+            M5_SHORTLIST_BIND(bc, 2);
+            M5_SHORTLIST_BIND(br, 3);
+            M5_SHORTLIST_BIND(ba, 4);
+            M5_SHORTLIST_BIND(bm, 5);
+            [enc dispatchThreadgroups:MTLSizeMake((out_dim + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+        {
+            M5_SHORTLIST_ENC(M5_K_SHORTLIST_BOUND);
+            M5_SHORTLIST_BIND(bx, 1);
+            M5_SHORTLIST_BIND(bw, 2);
+            M5_SHORTLIST_BIND(ba, 3);
+            M5_SHORTLIST_BIND(bm, 4);
+            M5_SHORTLIST_BIND(bn, 5);
+            [enc setThreadgroupMemoryLength:8u * 2u * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+        {
+            M5_SHORTLIST_ENC(M5_K_SHORTLIST_SELECT);
+            M5_SHORTLIST_BIND(bt, 1);
+            M5_SHORTLIST_BIND(br, 2);
+            M5_SHORTLIST_BIND(ba, 3);
+            M5_SHORTLIST_BIND(bn, 4);
+            M5_SHORTLIST_BIND(bi, 5);
+            [enc dispatchThreadgroups:MTLSizeMake((out_dim + 1023u) / 1024u, n_rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+        const bool one_row = m5_shortlist_one_row(n_rows);
+        for (uint32_t t = 0; t < n_rows; t++) {
+            id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:score];
+            if (one_row) {
+                [enc setBytes:&score_args length:sizeof(score_args) atIndex:0];
+                [enc setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
+            } else {
+                [enc setBytes:&score2_args length:sizeof(score2_args) atIndex:0];
+                [enc setBuffer:bn.buf offset:bn.off + t * 4u * f atIndex:5];
+            }
+            M5_SHORTLIST_BIND(bw, 1);
+            [enc setBuffer:bx.buf offset:bx.off + t * in_dim * f atIndex:2];
+            [enc setBuffer:bi.buf offset:bi.off + (uint64_t)t * cap * f atIndex:3];
+            [enc setBuffer:bl.buf offset:bl.off + (uint64_t)t * cap * f atIndex:4];
+            [enc dispatchThreadgroupsWithIndirectBuffer:bn.buf indirectBufferOffset:bn.off + t * 4u * f
+                                  threadsPerThreadgroup:MTLSizeMake(32, one_row ? (NSUInteger)m5_shortlist_score_nsg(out_dim) : 1u, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+#undef M5_SHORTLIST_ENC
+#undef M5_SHORTLIST_BIND
+        return ds4_gpu_finish_command_buffer(cb, owned, "m5 head shortlist");
+    }
+}
+
+===== 5. metal/mistral5.metal, lines 4721-4955 =====
+/* A shortlist of the output head for sampling, see m5_shortlist_build. A 2-bit copy of
+ * the rows, turned by a fixed orthogonal map (random signs, a Hadamard transform of each
+ * 1024 values, a reflection across the three parts), screens all rows; the few that can
+ * matter get their exact logit. The map makes the error of a row close to normal with
+ * the deviation |row error| |x| / sqrt(in_dim). */
+struct ds4_metal_args_m5_shortlist {
+    uint  in_dim;   /* 3072 */
+    uint  out_dim;
+    uint  cap;      /* entries per list */
+    float reach;    /* needed: rows down to this far below the maximum */
+    float margin;   /* in deviations */
+};
+
+static inline bool m5_shortlist_sign(uint i) {
+    i *= 0x9e3779b1u; i ^= i >> 15; i *= 0x85ebca77u; i ^= i >> 13;
+    return i >> 31;
+}
+
+template <typename V>
+static inline V m5_hadamard32(V v, ushort lane) {
+    FOR_UNROLL (ushort s = 1; s < 32; s <<= 1) {
+        const V o = simd_shuffle(v, ushort(lane ^ s));
+        v = lane & s ? o - v : v + o;
+    }
+    return v;
+}
+
+/* Row t of x to y[t], followed by the sum of y and |x| / sqrt(in_dim).
+ * Grid: (rows, 1, 1); threadsPerThreadgroup = (256, 1, 1) */
+kernel void kernel_m5_shortlist_turn(
+        constant ds4_metal_args_m5_shortlist & args,
+        device const float *x,
+        device float       *y,     /* [rows][in_dim + 4] */
+        uint   t    [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]],
+        threadgroup float  *tmp  [[threadgroup(0)]],     /* [3072] */
+        threadgroup float2 *part [[threadgroup(1)]]) {   /* [8] */
+    device const float *xt = x + t * 3072u;
+    device float *yt = y + t * 3076u;
+    float4 v[3];
+    FOR_UNROLL (uint b = 0; b < 3; b++) {
+        FOR_UNROLL (uint j = 0; j < 4; j++) {
+            const uint i = b * 1024u + (sg * 4u + j) * 32u + lane;
+            v[b][j] = m5_shortlist_sign(i) ? -xt[i] : xt[i];
+        }
+        v[b] = m5_hadamard32(v[b], lane);
+        FOR_UNROLL (uint j = 0; j < 4; j++) tmp[b * 1024u + (sg * 4u + j) * 32u + lane] = v[b][j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    FOR_UNROLL (uint b = 0; b < 3; b++) {
+        FOR_UNROLL (uint j = 0; j < 4; j++) v[b][j] = tmp[b * 1024u + lane * 32u + sg * 4u + j];
+        v[b] = m5_hadamard32(v[b], lane) * (1.0f / 32.0f);
+    }
+    const float4 mean = (v[0] + v[1] + v[2]) * (2.0f / 3.0f);
+    float2 acc = 0.0f;
+    FOR_UNROLL (uint b = 0; b < 3; b++) {
+        v[b] -= mean;
+        FOR_UNROLL (uint j = 0; j < 4; j++) yt[b * 1024u + lane * 32u + sg * 4u + j] = v[b][j];
+        acc += float2(dot(v[b], float4(1.0f)), dot(v[b], v[b]));
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) part[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane == 0) {
+        for (ushort i = 1; i < 8; i++) acc += part[i];
+        yt[3072] = acc.x;
+        yt[3073] = sqrt(acc.y / 3072.0f);
+    }
+}
+
+/* All rows by the 2-bit copy: weight = scale * (2 * code - 3). A byte holds four
+ * neighbouring codes of one row, a uint4 those of sixteen rows: the tile of a simdgroup.
+ * Grid: (ceil(out_dim / 64), 1, 1); threadsPerThreadgroup = (32, 4, 1) */
+template <uint NT>
+kernel void kernel_m5_shortlist_screen(
+        constant ds4_metal_args_m5_shortlist & args,
+        device const float *y,
+        device const uint4 *codes,  /* [out_dim / 16][in_dim / 4] */
+        device const float *rows,   /* [scale, deviation][out_dim] */
+        device float4      *out,    /* [NT][out_dim / 4] */
+        device float       *tops,   /* [NT][out_dim / 16]: the largest of each tile */
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort lane  [[thread_index_in_simdgroup]],
+        ushort sg    [[simdgroup_index_in_threadgroup]]) {
+    const uint tile = tgpig * 4u + sg, tiles = args.out_dim / 16u;
+    if (tile >= tiles) return;
+    device const uint4 *c = codes + tile * 768u;
+    float4 acc[NT][4];
+    FOR_UNROLL (uint t = 0; t < NT; t++) FOR_UNROLL (uint r = 0; r < 4; r++) acc[t][r] = 0.0f;
+    for (uint i = lane; i < 768u; i += 32u) {
+        const uint4 u = c[i];
+        float4 x[NT];
+        FOR_UNROLL (uint t = 0; t < NT; t++) x[t] = *(device const float4 *)(y + t * 3076u + i * 4u);
+        FOR_UNROLL (uint k = 0; k < 4; k++) {
+            const uint4 q = (u >> (2u * k)) & 0x03030303u;
+            FOR_UNROLL (uint r = 0; r < 4; r++) {
+                const float4 w = float4(as_type<uchar4>(q[r]));
+                FOR_UNROLL (uint t = 0; t < NT; t++) acc[t][r] += w * x[t][k];
+            }
+        }
+    }
+    FOR_UNROLL (uint t = 0; t < NT; t++) {
+        const float bias = 3.0f * y[t * 3076u + 3072u];
+        float top = -INFINITY;
+        FOR_UNROLL (uint r = 0; r < 4; r++) {
+            const uint at = tile * 4u + r;
+            const float4 v = (2.0f * simd_sum(acc[t][r]) - bias) * ((device const float4 *)rows)[at];
+            if (lane == r) out[t * (args.out_dim / 4u) + at] = v;
+            top = max(top, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+        if (lane == 0) tops[t * tiles + tile] = top;
+    }
+}
+template [[host_name("kernel_m5_shortlist_screen1")]] kernel void kernel_m5_shortlist_screen<1>(
+        constant ds4_metal_args_m5_shortlist &, device const float *, device const uint4 *, device const float *,
+        device float4 *, device float *, uint, ushort, ushort);
+template [[host_name("kernel_m5_shortlist_screen2")]] kernel void kernel_m5_shortlist_screen<2>(
+        constant ds4_metal_args_m5_shortlist &, device const float *, device const uint4 *, device const float *,
+        device float4 *, device float *, uint, ushort, ushort);
+template [[host_name("kernel_m5_shortlist_screen3")]] kernel void kernel_m5_shortlist_screen<3>(
+        constant ds4_metal_args_m5_shortlist &, device const float *, device const uint4 *, device const float *,
+        device float4 *, device float *, uint, ushort, ushort);
+
+/* The exact logit of the best approximate row bounds the maximum from below; reach
+ * under it is the lowest logit that can matter. Also resets the list.
+ * Grid: (rows, 1, 1); threadsPerThreadgroup = (256, 1, 1) */
+kernel void kernel_m5_shortlist_bound(
+        constant ds4_metal_args_m5_shortlist & args,
+        device const float  *x,
+        device const char   *head,   /* Q8_0 [out_dim][in_dim] */
+        device const float  *approx, /* [rows][out_dim] */
+        device const float  *tops,   /* [rows][out_dim / 16] */
+        device uint4        *count,  /* [rows]: entries, 1, 1, bound as float */
+        uint   t    [[threadgroup_position_in_grid]],
+        uint   id   [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]],
+        threadgroup float2 *part [[threadgroup(0)]]) {   /* [8] */
+    device const float *a = tops + t * (args.out_dim / 16u);
+    float top = -INFINITY;
+    uint at = 0;
+    for (uint i = id; i < args.out_dim / 16u; i += 256u) if (a[i] > top) { top = a[i]; at = i; }
+    const float best = simd_max(top);
+    const uint best_at = simd_min(top == best ? at : UINT_MAX);
+    if (lane == 0) part[sg] = float2(best, as_type<float>(best_at));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 win = part[0];
+    for (ushort i = 1; i < 8; i++) if (part[i].x > win.x) win = part[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tile = min(as_type<uint>(win.y), args.out_dim / 16u - 1u) * 16u, nb = args.in_dim / 32u;
+    uint row = tile;
+    for (uint i = tile; i < tile + 16u; i++) if (approx[t * args.out_dim + i] == win.x) row = i;
+    device const block_q8_0 *w = (device const block_q8_0 *)head + (ulong)row * nb;
+    device const float *xt = x + t * args.in_dim;
+    float acc = 0.0f;
+    for (uint i = id; i < args.in_dim; i += 256u)
+        acc += (float)w[i / 32u].qs[i % 32u] * (float)w[i / 32u].d * xt[i];
+    acc = simd_sum(acc);
+    if (lane == 0) part[sg].x = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (id == 0) {
+        for (ushort i = 1; i < 8; i++) acc += part[i].x;
+        /* room for the rounding of this sum and of the approximate logits */
+        count[t] = uint4(0u, 1u, 1u, as_type<uint>(acc - args.reach - 1e-3f - 1e-4f * abs(acc)));
+    }
+}
+
+/* The rows that can reach the bound, in any order.
+ * Grid: (ceil(out_dim / 1024), rows, 1); threadsPerThreadgroup = (256, 1, 1) */
+kernel void kernel_m5_shortlist_select(
+        constant ds4_metal_args_m5_shortlist & args,
+        device const float  *y,
+        device const float  *rows,
+        device const float4 *approx,
+        device atomic_uint  *count,
+        device uint         *ids,    /* [rows][cap] */
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        uint   id    [[thread_index_in_threadgroup]]) {
+    const uint i = tgpig.x * 256u + id, t = tgpig.y;
+    uint hit = 0;
+    if (i * 4u < args.out_dim) {
+        const float bound = as_type<float>(atomic_load_explicit(count + t * 4u + 3u, memory_order_relaxed));
+        const float unit = args.margin * y[t * 3076u + 3073u];
+        const bool4 in = approx[t * (args.out_dim / 4u) + i] + unit * ((device const float4 *)rows)[args.out_dim / 4u + i] >= bound;
+        const uint4 bit = select(uint4(0), uint4(1, 2, 4, 8), in);
+        hit = bit.x | bit.y | bit.z | bit.w;
+    }
+    const uint n = popcount(hit), total = simd_sum(n);
+    if (total == 0) return;
+    uint at = simd_prefix_exclusive_sum(n);
+    const uint base = simd_is_first() ? atomic_fetch_add_explicit(count + t * 4u, total, memory_order_relaxed) : 0u;
+    at += simd_broadcast_first(base);
+    for (uint k = 0; k < 4; k++) if (hit >> k & 1u && at < args.cap) ids[t * args.cap + at++] = i * 4u + k;
+}
+
+/* The listed rows for a pass of one row, by the arithmetic of kernel_mul_mv_q8_0_f32
+ * for the same bits.
+ * Grid: (entries, 1, 1); threadsPerThreadgroup = (32, nsg, 1) */
+kernel void kernel_m5_shortlist_score(
+        constant ds4_metal_args_mul_mv & args,   /* ne0 = cap */
+        device const char *head,
+        device const char *x,
+        device const uint *ids,
+        device       char *out,                  /* [cap] */
+        threadgroup  char *shmem [[threadgroup(0)]],
+        uint   n     [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    if (n >= (uint)args.ne0) return;
+    const uint row = ids[n];
+    kernel_mul_mv_q8_0_f32_plain_impl<1, constant ds4_metal_args_mul_mv &>(
+        args, head + (ulong)row * args.nb01, x, out + (ulong)n * 4u, shmem, uint3(0), tiisg, sgitg);
+}
+
+/* The same for a pass of two rows, where the full product is
+ * kernel_mul_mv_ext_q8_0_f32_r1_2 and groups its sums in another way: a simdgroup
+ * takes 32 / nxpsg entries. ne11 = 1: only the first of the two activations counts.
+ * Grid: (entries, 1, 1), of which the last ones stay idle; threadsPerThreadgroup = (32, 1, 1) */
+kernel void kernel_m5_shortlist_score2(
+        constant ds4_metal_args_mul_mv_ext & args,   /* ne0 = cap */
+        device const char *head,
+        device const char *x,
+        device const uint *ids,
+        device       char *out,                      /* [cap] */
+        device const uint *count,
+        uint   tg    [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint slot = tiisg / FC_mul_mv_nxpsg, n = tg * (32 / FC_mul_mv_nxpsg) + slot;
+    if (n >= min(count[0], (uint)args.ne0)) return;
+    kernel_mul_mv_ext_q4_f32_impl<2, block_q8_0, 8, dequantize_q8_0_t4>(
+        args, head + ((long)ids[n] - (long)slot) * (long)args.nb01, x, out + ((long)n - (long)slot) * 4,
+        uint3(0), tiisg, 0);
+}
