@@ -132,7 +132,7 @@ cmp /path/to/work/replay-on.kld /path/to/work/replay-off.kld && echo identical
 
 **llama.cpp already has a kernel that takes 16 updates at once** and does most of the work on the matrix cores. Another engine has such a kernel for this card, too. But llama.cpp only uses its own on other AMD chips, and only for models with 16, 32, 48 or 64 heads. Nano has 24. In the first version of these instructions I called it "not worth trying" just because llama.cpp never picks it. That was a weak reason.
 
-`block-kernel.diff` allows it for this card and for 24 heads. It compiles for gfx1200 [offline]. **It has never run on this card.**
+`block-kernel.diff` allows it for this card and for 24 heads. It compiles for gfx1200 [offline]. **It hasn't run properly on this card yet.** On 2026-12-30 the PC tried it in the model together with `delta-net.patch`. That can't work: the patch shortens the state to 64 columns, and the kernel needs 128. Follow the steps below instead.
 
 It only works with the padded state of 128 columns. So one benchmark run compares both ways: the rows "native" use our kernels, and the rows "padded" use the block kernel from 64 updates on.
 
