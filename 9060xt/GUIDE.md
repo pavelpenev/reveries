@@ -25,6 +25,7 @@ It combines four things: what we learned while speeding up the same model on an 
 | `REVIEW-preselect-m3a.md` | review of the PC's first results (branch `preselect-m3a`): what to fix, what to test again, and in which order |
 | `ENGINE-OPTIONS.md` | every engine option of `0896688`, its default, and what to expect on this card |
 | `mac-output-head-shortlist.txt` | the Mac code behind section 5.5, for reading only |
+| `task-test/` | 310 questions and a script that compares the 8-bit, 5-bit and 4-bit files. Start with `README.md` there |
 | `delta-net/` | the delta net patch, its tests, and a test of llama.cpp's block kernel. Start with `GUIDE.md` there |
 
 ---
@@ -49,7 +50,7 @@ It combines four things: what we learned while speeding up the same model on an 
 |---:|---|---|---|---|
 | 1 | **Switch Resizable BAR on** and run the unmodified engine (section 3) | writing | about 3 ms per word if the launch commands still sit in RAM [calc] | no |
 | 2 | Record a baseline with a fixed context (3) | everything | | no |
-| 3 | **Smaller fixed weights**: a 5-bit FITQ file (5.8) | writing | **44.0 → 56.6 tok/s with 5 bits, 65.2 with 4** [card]. Tasks not tested yet | a little, test it |
+| 3 | **Smaller fixed weights**: a 5-bit FITQ file (5.8) | writing | **44.0 → 56.6 tok/s with 5 bits, 65.2 with 4** [card]. A first small task test showed no loss, the larger one is in `task-test/` | a little, test it |
 | 4 | **Preselection for the output layer** (5.5) | writing | built with a 4-bit copy: +4% with 8-bit weights, nothing with FITQ [card]. A 2-bit copy could bring about 3.5% with a 5-bit file [calc] | no |
 | 5 | **Misses of the first expert layers** (6.1) | writing | unknown, measure the wait first | no |
 | 6 | Delta net: test the patch's quality, then compare it with llama.cpp's block kernel (5.2) | reading | +6.7% [card], perhaps 3–4% more [calc] | last bits |
@@ -538,12 +539,13 @@ Long prompts still empty the borrowed part of the cache. Refilling it early save
 
 **Then test on tasks.** Loss per token didn't predict them well [Mac]:
 
-- **The file:** two-bit experts, which alone cost 0.058 nats per token, twelve times our limit. It also had 5-bit fixed weights and read with 8-bit numbers, so we can't say which part caused what.
+- **The file of the first comparison:** two-bit experts, which alone cost 0.058 nats per token, twelve times our limit. It also had 5-bit fixed weights and read with 8-bit numbers, so we can't say which part caused what.
 - **As good as Mistral's API:** programming tasks (14 of 18 for both) and Django bugs (16 of 16 for both).
-- **Worse:** code reviews (0.43 against 0.54). Part of that may come from a second attempt that the API side sometimes made.
-- **Also worse:** short questions about well-known subjects (42 against 50 of 100, first results).
+- **Worse:** code reviews. In 46 reviews the local file found 26% of the known defects, the API 36% (range of the difference: 3.5 to 16.6 points). A first comparison had shown the same direction (0.43 against 0.54).
+- **Also worse:** short questions about well-known subjects (42 against 50 of 100) and knowledge questions (168 against 175 and 180 of 210).
+- **No loss visible:** SQL, science questions and competition math.
 
-**So use reviews and fact questions as your first alarm,** and coding tasks as the final check.
+**So use reviews and fact questions as your first alarm,** and coding tasks as the final check. **`task-test/` has 310 knowledge and fact questions with a script** that asks, scores and compares, and can be stopped at any time. Plan two rounds: with one, the API already looked different from itself.
 
 **Never wait for "significant" with more and more data.** Fix the amount first, look once.
 
@@ -658,7 +660,7 @@ Results that depend on the balance between link and GPU can turn out differently
 |---|---|---|
 | 1. Resizable BAR, unmodified `0896688` | it starts, `replay` is on, tests pass | it crashes with Resizable BAR on: open an issue, use `replay=off` for now |
 | 2. Baseline, with and without the draft head | three starts within 4% | `evicted_ms` keeps growing, or the link is under 24 GB/s |
-| 3. A 5-bit FITQ file | speed and quality rule: passed [card]. Open: reviews and fact questions | it fails: go back to the 8-bit file |
+| 3. A 5-bit FITQ file | speed and quality rule: passed [card]. Open: `task-test/` (two nights), then reviews | it fails: go back to the 8-bit file |
 | 4. Preselection for the output layer | first version works [card]. Open: a check mode that finds missing words, and the 2-bit copy | the list is often too long with your sampler, or grammars often reject words in tool calls |
 | 5. Print misses and waits per layer | you know the wait per pass | under 2 ms: skip the guessing |
 | 6. Delta net: quality test, then the block kernel, then the version with hints | passes the quality rule, with accepted and rejected drafts | the block kernel isn't at least 25% faster: keep our kernels and stop there |
