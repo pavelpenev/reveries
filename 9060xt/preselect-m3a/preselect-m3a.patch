@@ -1,0 +1,1333 @@
+diff -ruN a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp	2026-12-30 11:17:46.398114891 +0200
++++ b/common/common.cpp	2026-12-30 09:01:35.475379444 +0200
+@@ -20,12 +20,15 @@
+ #include <cmath>
+ #include <chrono>
+ #include <cstdarg>
++#include <cstdlib>
+ #include <cstring>
++#include <cctype>
+ #include <ctime>
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
++#include <map>
+ #include <random>
+ #include <regex>
+ #include <sstream>
+@@ -34,6 +37,8 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#include "ggml-backend.h"
++
+ #if defined(__APPLE__) && defined(__MACH__)
+ #include <sys/types.h>
+ #include <sys/sysctl.h>
+@@ -2249,6 +2254,287 @@
+     cparams.flash_attn_type   = params.flash_attn_type;
+     cparams.cb_eval           = params.cb_eval;
+     cparams.cb_eval_user_data = params.cb_eval_user_data;
++
++    // B1 zero-count instrumentation (dev-only, opt-in via env LLAMA_ZERO_COUNT).
++    // Observes the MoE activation-output tensors (named "ffn_moe_relu_sqr-<il>" etc.
++    // unconditionally by llama_context::graph_get_cb) after each graph eval and counts
++    // exact zeros: the share of the experts' second (down) matrix input that a
++    // zero-skip kernel could avoid reading (guide section 5.4). Nano uses
++    // LLM_FFN_RELU_SQR, so zeros are exact. Run with replay=off: replayed graphs do
++    // not re-fire the scheduler eval callback per node. Big prefill tensors are
++    // skipped (decode-path measurement).
++    if (getenv("LLAMA_ZERO_COUNT")) {
++        cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
++            static std::map<int, std::pair<uint64_t, uint64_t>> zc_stats; // layer -> (zeros, total)
++            const char * nm = t->name;
++            const bool target =
++                strncmp(nm, "ffn_moe_relu_sqr", 16) == 0 ||
++                strncmp(nm, "ffn_sqr(relu)", 13) == 0 ||   // dense/shared-expert down-input (post-square)
++                strncmp(nm, "ffn_moe_swiglu", 13) == 0 ||
++                strncmp(nm, "ffn_moe_reglu", 12) == 0 ||
++                strncmp(nm, "ffn_moe_relu", 11) == 0 ||
++                strncmp(nm, "ffn_moe_geglu", 12) == 0;
++            if (ask) return target;
++            if (!target) return true;
++            const size_t nb = ggml_nbytes(t);
++            if (nb == 0 || nb > 64u*1024u*1024u) return true; // skip empty / big prefill tensors
++            std::vector<char> buf(nb);
++            ggml_backend_tensor_get(t, buf.data(), 0, nb);
++            uint64_t zeros = 0, total = 0;
++            if (t->type == GGML_TYPE_F32) {
++                const float * p = (const float *) buf.data();
++                total = nb / sizeof(float);
++                for (uint64_t i = 0; i < total; i++) zeros += (p[i] == 0.0f);
++            } else if (t->type == GGML_TYPE_F16) {
++                const ggml_fp16_t * p = (const ggml_fp16_t *) buf.data();
++                total = nb / sizeof(ggml_fp16_t);
++                for (uint64_t i = 0; i < total; i++) zeros += (ggml_fp16_to_fp32(p[i]) == 0.0f);
++            } else if (t->type == GGML_TYPE_BF16) {
++                const ggml_bf16_t * p = (const ggml_bf16_t *) buf.data();
++                total = nb / sizeof(ggml_bf16_t);
++                for (uint64_t i = 0; i < total; i++) zeros += (ggml_bf16_to_fp32(p[i]) == 0.0f);
++            } else {
++                fprintf(stderr, "ZEROCOUNT skip unhandled type=%d name=%s\n", (int) t->type, nm);
++                return true;
++            }
++            int il = -1;
++            if (const char * dash = strrchr(nm, '-')) il = atoi(dash + 1);
++            auto & st = zc_stats[il];
++            st.first += zeros; st.second += total;
++            fprintf(stderr, "ZEROCOUNT layer=%d zeros=%" PRIu64 " total=%" PRIu64 " share=%.4f cum=%.4f name=%s\n",
++                    il, zeros, total, total ? (double) zeros / (double) total : 0.0,
++                    st.second ? (double) st.first / (double) st.second : 0.0, nm);
++            return true;
++        };
++        fprintf(stderr, "ZEROCOUNT armed via LLAMA_ZERO_COUNT (run with replay=off)\n");
++    }
++
++    // B5 Z0 activation dump (dev-only, opt-in via env LLAMA_DUMP_ACT=1 + LLAMA_DUMP_ACT_DIR):
++    // observes the same down-projection input tensors as LLAMA_ZERO_COUNT
++    // ("ffn_moe_relu_sqr-<il>" routed MoE [f, n_expert_used, n_tokens],
++    //  "ffn_sqr(relu)-<il>" dense/shared [n_ff, n_tokens]) and writes the
++    // first N_SAMPLES raw float32 samples per tensor name to
++    // <dir>/<sanitized-name>.bin for the zero-skip feasibility bench. Decode path only
++    // (token dim == 1: routed token dim is ne[2], dense token dim is ne[1]).
++    // BF16 tensors are expanded to float32 on write (src type recorded in header).
++    // File format: header {char magic[8]="ZACT0002", uint32 name_len, char name[name_len],
++    // uint32 ndims, int64 ne[4], uint32 src_type, uint64 n_samples_planned},
++    // then per sample {uint64 sample_index, uint64 nelems, float32 data[nelems]}.
++    // Takes precedence over LLAMA_ZERO_COUNT/LLAMA_DUMP_HEAD if several are set (last
++    // cparams.cb_eval assignment wins). Run with replay=off.
++    if (getenv("LLAMA_DUMP_ACT")) {
++        const char * dump_dir_env = getenv("LLAMA_DUMP_ACT_DIR");
++        if (dump_dir_env && *dump_dir_env) {
++            cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
++                static std::map<std::string, int> dumped; // tensor name -> samples written
++                static const int N_SAMPLES = 8;
++                static const char * dump_dir = getenv("LLAMA_DUMP_ACT_DIR");
++                const char * nm = t->name;
++                const bool is_moe   = strncmp(nm, "ffn_moe_relu_sqr", 16) == 0;
++                const bool is_dense = strncmp(nm, "ffn_sqr(relu)", 13) == 0;
++                if (ask) return is_moe || is_dense;
++                if (!is_moe && !is_dense) return true;
++                // decode path only: token dim == 1 (moe: ne[2], dense/shared: ne[1])
++                if (is_moe) {
++                    if (t->ne[2] != 1 || t->ne[3] != 1) return true;
++                } else {
++                    if (t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1) return true;
++                }
++                if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_BF16) return true;
++                const size_t nb = ggml_nbytes(t);
++                if (nb == 0 || nb > 64u*1024u*1024u) return true;
++                std::string name(nm);
++                int & cnt = dumped[name];
++                if (cnt >= N_SAMPLES) return true;
++                std::string fn = name;
++                for (char & c : fn) {
++                    if (!isalnum((unsigned char) c) && c != '.' && c != '-') c = '_';
++                }
++                const std::string path = std::string(dump_dir) + "/" + fn + ".bin";
++                FILE * f = nullptr;
++                if (cnt == 0) {
++                    f = fopen(path.c_str(), "wb");
++                    if (!f) { fprintf(stderr, "DUMPACT cannot open %s\n", path.c_str()); return true; }
++                    const char magic[8] = { 'Z', 'A', 'C', 'T', '0', '0', '0', '2' };
++                    const uint32_t name_len = (uint32_t) name.size();
++                    const uint32_t ndims = (uint32_t) ggml_n_dims(t);
++                    const uint32_t src_type = (uint32_t) t->type;
++                    const uint64_t n_planned = N_SAMPLES;
++                    fwrite(magic, 1, 8, f);
++                    fwrite(&name_len, 4, 1, f);
++                    fwrite(name.data(), 1, name_len, f);
++                    fwrite(&ndims, 4, 1, f);
++                    fwrite(t->ne, 8, 4, f);
++                    fwrite(&src_type, 4, 1, f);
++                    fwrite(&n_planned, 8, 1, f);
++                } else {
++                    f = fopen(path.c_str(), "ab");
++                    if (!f) { fprintf(stderr, "DUMPACT cannot open %s\n", path.c_str()); return true; }
++                }
++                std::vector<char> buf(nb);
++                ggml_backend_tensor_get(t, buf.data(), 0, nb);
++                const uint64_t sample_index = (uint64_t) cnt;
++                const uint64_t nelems = (uint64_t) ggml_nelements(t);
++                fwrite(&sample_index, 8, 1, f);
++                fwrite(&nelems, 8, 1, f);
++                if (t->type == GGML_TYPE_F32) {
++                    fwrite(buf.data(), 1, nb, f);
++                } else { // BF16 -> expand to F32
++                    const uint16_t * src = (const uint16_t *) buf.data();
++                    std::vector<float> f32(nelems);
++                    for (uint64_t i = 0; i < nelems; i++) {
++                        const uint32_t u = (uint32_t) src[i] << 16;
++                        memcpy(&f32[i], &u, sizeof(float));
++                    }
++                    fwrite(f32.data(), 1, nelems * sizeof(float), f);
++                }
++                fclose(f);
++                cnt++;
++                fprintf(stderr, "DUMPACT name=%s sample=%d nelems=%llu type=%d -> %s\n",
++                        nm, (int) sample_index, (unsigned long long) nelems, (int) t->type, path.c_str());
++                return true;
++            };
++            fprintf(stderr, "DUMPACT armed via LLAMA_DUMP_ACT (dir=%s, run with replay=off)\n", dump_dir_env);
++        }
++    }
++
++    // B5 M2 hidden-state dump (dev-only, opt-in via env LLAMA_DUMP_HEAD=PATH):
++    // observes the output-layer input tensor (named "result_norm" by
++    // llama_model_nemochonk::graph) after each eval and appends its rows as raw
++    // float32 vectors to PATH (header: uint64 count written at close). Used to
++    // validate output-preselection statistics on REAL hidden states.
++    // LLAMA_DUMP_HEAD_N caps the number of vectors (default 256).
++    const char * dump_head_env = getenv("LLAMA_DUMP_HEAD");
++    if (dump_head_env) {
++        cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
++            static const char * dump_head = getenv("LLAMA_DUMP_HEAD");
++            static FILE * fp = nullptr;
++            static uint64_t written = 0, cap = 0;
++            static bool opened = false;
++            if (!opened) {
++                opened = true;
++                const char * nenv = getenv("LLAMA_DUMP_HEAD_N");
++                cap = nenv ? strtoull(nenv, nullptr, 10) : 256;
++                fp = fopen(dump_head, "wb");
++                if (fp) { uint64_t zero = 0; fwrite(&zero, 8, 1, fp); } // count placeholder
++                fprintf(stderr, "DUMPHEAD armed path=%s cap=%llu fp=%p\n", dump_head, (unsigned long long) cap, (void *) fp);
++            }
++            const bool target = strcmp(t->name, "result_norm") == 0;
++            if (ask) return target && fp && written < cap;
++            if (!target || !fp || written >= cap) return true;
++            const size_t nb = ggml_nbytes(t);
++            const int64_t rows = t->ne[1] > 0 ? t->ne[1] : 1;
++            if (nb == 0 || nb > 64u*1024u*1024u || rows > 8) return true; // decode-sized only
++            std::vector<char> buf(nb);
++            ggml_backend_tensor_get(t, buf.data(), 0, nb);
++            const int64_t cols = t->ne[0];
++            std::vector<float> out((size_t) rows * cols);
++            if (t->type == GGML_TYPE_F32) {
++                memcpy(out.data(), buf.data(), nb);
++            } else if (t->type == GGML_TYPE_F16) {
++                const ggml_fp16_t * p = (const ggml_fp16_t *) buf.data();
++                for (int64_t i = 0; i < rows * cols; i++) out[i] = ggml_fp16_to_fp32(p[i]);
++            } else if (t->type == GGML_TYPE_BF16) {
++                const ggml_bf16_t * p = (const ggml_bf16_t *) buf.data();
++                for (int64_t i = 0; i < rows * cols; i++) out[i] = ggml_bf16_to_fp32(p[i]);
++            } else {
++                fprintf(stderr, "DUMPHEAD skip type=%d\n", (int) t->type);
++                return true;
++            }
++            fwrite(out.data(), sizeof(float), out.size(), fp);
++            written += rows;
++            fflush(fp);
++            if (written >= cap) {
++                fseek(fp, 0, SEEK_SET);
++                fwrite(&written, 8, 1, fp);
++                fclose(fp); fp = nullptr;
++                fprintf(stderr, "DUMPHEAD complete written=%llu\n", (unsigned long long) written);
++            }
++            return true;
++        };
++    }
++
++    // B5 M3a check mode (dev-only, opt-in via env LLAMA_PRESELECT_CHECK=1, only meaningful when
++    // LLAMA_PRESELECT activates the preselect graph path): the nemochook graph then also builds the
++    // full-layer logits beside the part logits (named "result_output_full", the op output
++    // "preselect_ids"). After each eval, compare the rescored (finite) positions of the part logits
++    // against the full logits bit-exact on host and log the mismatches. The non-candidate rows are
++    // -INFINITY in the part logits by design and are not compared. Run with replay=off: replayed
++    // graphs do not re-fire the scheduler eval callback per node (see LLAMA_ZERO_COUNT).
++    // fprintf(stderr) like the LLAMA_DUMP_HEAD/LLAMA_MOE_STATS patches: LLAMA_LOG_WARN is not
++    // visible to this file and stderr is visible at any verbosity.
++    if (getenv("LLAMA_PRESELECT_CHECK")) {
++        cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
++            static std::vector<float> part, full;
++            static std::vector<int32_t> ids;
++            static int64_t n_tokens = 0;
++            static bool have_part = false, have_full = false;
++            const char * nm = t->name;
++            const bool is_part = strcmp(nm, "result_output") == 0;
++            const bool is_full = strcmp(nm, "result_output_full") == 0;
++            const bool is_ids  = strcmp(nm, "preselect_ids") == 0;
++            if (ask) return is_part || is_full || is_ids;
++            if (!is_part && !is_full && !is_ids) return true;
++            const size_t nb = ggml_nbytes(t);
++            if (nb == 0 || nb > 64u*1024u*1024u) return true;
++            std::vector<char> buf(nb);
++            ggml_backend_tensor_get(t, buf.data(), 0, nb);
++            if (is_ids) {
++                if (t->type != GGML_TYPE_I32) return true;
++                ids.assign((const int32_t *) buf.data(), (const int32_t *) buf.data() + nb/sizeof(int32_t));
++                return true;
++            }
++            if (t->type != GGML_TYPE_F32 || t->ne[2]*t->ne[3] != 1) return true;
++            std::vector<float> v((const float *) buf.data(), (const float *) buf.data() + nb/sizeof(float));
++            if (is_full) {
++                // the full logits of an eval arrive before the part logits of the same eval
++                have_part = false;
++                full = std::move(v);
++                have_full = true;
++            } else {
++                part = std::move(v);
++                n_tokens = t->ne[1];
++                have_part = true;
++            }
++            if (have_part && have_full) {
++                constexpr int64_t CAP = 4096; // nemochonk_preselect op, see ggml-cuda/internal-ops.cu
++                size_t mismatches = 0, compared = 0;
++                double maxdiff = 0.0;
++                const int64_t n_vocab = (int64_t) (full.size()/n_tokens);
++                for (int64_t tok = 0; tok < n_tokens; tok++) {
++                    for (int64_t r = 0; r < n_vocab; r++) {
++                        const float p = part[tok*n_vocab + r];
++                        if (!std::isfinite(p)) continue; // non-candidate rows are -inf by design
++                        compared++;
++                        const float f = full[tok*n_vocab + r];
++                        if (p != f) {
++                            mismatches++;
++                            maxdiff = std::max(maxdiff, (double) std::fabs((double) p - (double) f));
++                            if (mismatches <= 10) {
++                                fprintf(stderr, "preselect-check: mismatch token=%lld row=%lld part=%g full=%g\n",
++                                        (long long) tok, (long long) r, (double) p, (double) f);
++                            }
++                        }
++                    }
++                }
++                fprintf(stderr, "preselect-check: tokens=%lld mismatches=%zu maxdiff=%g (compared %zu rescored positions)\n",
++                        (long long) n_tokens, mismatches, maxdiff, compared);
++                if (!ids.empty()) {
++                    uint32_t max_count = 0;
++                    for (int64_t tok = 0; tok < n_tokens; tok++) {
++                        max_count = std::max(max_count, (uint32_t) ids[tok*(CAP + 1)]);
++                    }
++                    if (max_count > (uint32_t) CAP) {
++                        fprintf(stderr, "preselect: list overflow count=%u (CAP=%d)\n", max_count, (int) CAP);
++                    }
++                }
++                have_part = have_full = false;
++                part.clear(); full.clear(); ids.clear();
++            }
++            return true;
++        };
++    }
++
+     cparams.offload_kqv       = !params.no_kv_offload;
+     cparams.no_perf           = params.no_perf;
+     cparams.op_offload        = !params.no_op_offload;
+diff -ruN a/common/io-engine.cpp b/common/io-engine.cpp
+--- a/common/io-engine.cpp	2026-12-30 11:17:46.402017328 +0200
++++ b/common/io-engine.cpp	2026-12-30 09:20:25.108549469 +0200
+@@ -216,6 +216,22 @@
+         [](const common_params_io_engine & io) { return std::string(switch_str(io.prefetch_prompt)); },
+     },
+     {
++        "prefetch-prompt-min", "N",
++        "smallest prompt batch in tokens that switches on the two-layer whole-layer prefetch stream (default: 2048, 0 = never)",
++        [](common_params_io_engine & io, const std::string & v) {
++            char * end = nullptr;
++            const unsigned long n = std::strtoul(v.c_str(), &end, 10);
++            if (v.empty() || !std::isdigit((unsigned char) v[0]) || *end != '\0') {
++                return false;
++            }
++            io.prefetch_prompt_min = (int64_t) n;
++            return true;
++        },
++        [](const common_params_io_engine & io) {
++            return io.prefetch_prompt_min < 0 ? std::string("default") : std::to_string(io.prefetch_prompt_min);
++        },
++    },
++    {
+         "expert-ram", "auto|all|SIZE",
+         "RAM for the experts, e.g. 32G. the others are read from the drive when they are needed. auto: all experts if they fit, else what is free",
+         [](common_params_io_engine & io, const std::string & v) {
+@@ -554,7 +570,8 @@
+     res.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF;
+     res.lookup_device   = io.lookup_both ? 2 : io.lookup_gpu == COMMON_IO_ON ? 1 : 0;
+     res.cache_routing   = io.cache_routing;
+-    res.prefetch_prompt_min = io.two_layers && !io.one_tensor ? res.prefetch_prompt_min : 0;
++    res.prefetch_prompt_min = io.two_layers && !io.one_tensor ?
++        (io.prefetch_prompt_min >= 0 ? (uint32_t) io.prefetch_prompt_min : res.prefetch_prompt_min) : 0;
+     res.prefetch_prompt_tensor = io.prefetch_prompt != COMMON_IO_OFF && io.one_tensor;
+     res.kv_pool         = io.kv_pool;
+     res.kv_ram          = (float) io.kv_share;
+diff -ruN a/common/io-engine.h b/common/io-engine.h
+--- a/common/io-engine.h	2026-12-30 11:17:46.403128270 +0200
++++ b/common/io-engine.h	2026-12-30 09:20:20.523032633 +0200
+@@ -26,6 +26,7 @@
+     common_io_switch kv_paging       = COMMON_IO_AUTO;
+     common_io_switch prefetch_token  = COMMON_IO_AUTO;
+     common_io_switch prefetch_prompt = COMMON_IO_AUTO;
++    int64_t     prefetch_prompt_min = -1; // tokens, -1 = engine default (2048); two_layers mode only
+     common_io_switch lookup_gpu      = COMMON_IO_AUTO;
+     common_io_switch gemv            = COMMON_IO_AUTO;
+     common_io_switch gemm            = COMMON_IO_AUTO;
+diff -ruN a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+--- a/ggml/src/ggml-cpu/ops.cpp	2026-12-30 11:17:53.383726418 +0200
++++ b/ggml/src/ggml-cpu/ops.cpp	2026-12-30 06:10:00.247500573 +0200
+@@ -12463,6 +12463,106 @@
+     }
+ }
+ 
++// nemochonk_preselect (B5 M3a 4.2+4.3): naive single-threaded reference of the in-graph
++// candidate list of the 4-bit rotated output copy. The HIP implementation in
++// ggml-cuda/internal-ops.cu follows tools/preselect-bench/cand_bench.cpp; this one follows
++// tools/preselect-bench/rough_candidates.cpp (the CPU reference the candidate dumps are made with).
++//   src: codes I8 [1536, 262144], scales F32 [262144], sigma F32 [262144], x F32 [3072, n_tokens] (unrotated)
++//   dst: I32 [4097, n_tokens]: [0,t] = collected count (may exceed CAP), [1..CAP,t] = row ids, padded with 0
++#define GGML_NEMOCHONK_PRESELECT_ROWS 262144
++#define GGML_NEMOCHONK_PRESELECT_COLS 3072
++#define GGML_NEMOCHONK_PRESELECT_CAP   4096
++
++static inline uint32_t ggml_nemochonk_m5_sign(uint32_t i) {
++    i *= 0x9e3779b1u; i ^= i >> 15; i *= 0x85ebca77u; i ^= i >> 13;
++    return i >> 31;
++}
++
++// the Mac m5_shortlist_turn on one 3072-value row (copy_builder.cpp turn_row)
++static void ggml_nemochonk_turn(float * v, int cols) {
++    const int B = 1024;
++    for (int i = 0; i < cols; i++) if (ggml_nemochonk_m5_sign(i)) v[i] = -v[i];
++    for (int b = 0; b < cols/B; b++) {
++        float * blk = v + b*B;
++        for (int s = 1; s < B; s <<= 1)
++            for (int i = 0; i < B; i += 2*s)
++                for (int j = i; j < i + s; j++) {
++                    const float x = blk[j], y = blk[j + s];
++                    blk[j] = x + y; blk[j + s] = x - y;
++                }
++        for (int i = 0; i < B; i++) blk[i] /= 32.0f;
++    }
++    const int nb = cols/B;
++    for (int i = 0; i < B; i++) {
++        float mean = 0.0f;
++        for (int b = 0; b < nb; b++) mean += v[b*B + i];
++        mean *= 2.0f/3.0f;
++        for (int b = 0; b < nb; b++) v[b*B + i] -= mean;
++    }
++}
++
++static void ggml_compute_forward_nemochonk_preselect(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    if (params->ith != 0) {
++        return; // single-threaded reference
++    }
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * scales = dst->src[1];
++    const ggml_tensor * sigma  = dst->src[2];
++    const ggml_tensor * x      = dst->src[3];
++
++    GGML_ASSERT(codes->type == GGML_TYPE_I8 && scales->type == GGML_TYPE_F32 && sigma->type == GGML_TYPE_F32 &&
++        x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
++    GGML_ASSERT(codes->ne[0] == GGML_NEMOCHONK_PRESELECT_COLS/2 && codes->ne[1] == GGML_NEMOCHONK_PRESELECT_ROWS);
++    GGML_ASSERT(scales->ne[0] == GGML_NEMOCHONK_PRESELECT_ROWS && sigma->ne[0] == GGML_NEMOCHONK_PRESELECT_ROWS);
++    GGML_ASSERT(x->ne[0] == GGML_NEMOCHONK_PRESELECT_COLS && dst->ne[0] == GGML_NEMOCHONK_PRESELECT_CAP + 1 &&
++        dst->ne[1] == x->ne[1]);
++    GGML_ASSERT(ggml_is_contiguous(codes) && ggml_is_contiguous(scales) && ggml_is_contiguous(sigma) &&
++        ggml_is_contiguous(x) && ggml_is_contiguous(dst));
++
++    const int ROWS = GGML_NEMOCHONK_PRESELECT_ROWS, COLS = GGML_NEMOCHONK_PRESELECT_COLS, CAP = GGML_NEMOCHONK_PRESELECT_CAP;
++    const int n_tokens = (int) x->ne[1];
++    const uint8_t * codes_d  = (const uint8_t *) codes->data;
++    const float   * scales_d = (const float *) scales->data;
++    const float   * sigma_d  = (const float *) sigma->data;
++    const float   * x_d      = (const float *) x->data;
++    int32_t       * dst_d    = (int32_t *) dst->data;
++
++    std::vector<float> xt(COLS), rough(ROWS);
++    for (int t = 0; t < n_tokens; t++) {
++        const float * xv = x_d + (size_t) t*COLS;
++        for (int j = 0; j < COLS; j++) xt[j] = xv[j];
++        ggml_nemochonk_turn(xt.data(), COLS);
++        float s = 0.0f;
++        for (int j = 0; j < COLS; j++) s += xt[j]*xt[j];
++        const float thr_scale = 5.0f*sqrtf(s); // margin 5 times ||xt||
++        float br = -1e30f;
++        for (int r = 0; r < ROWS; r++) {
++            const uint8_t * cp = codes_d + (size_t) r*(COLS/2);
++            float sr = 0.0f;
++            for (int j = 0; j < COLS; j += 2) {
++                const int c0 = (cp[j/2] & 0xF) - 8;
++                const int c1 = (cp[j/2] >> 4) - 8;
++                sr += (float) (c0*xt[j] + c1*xt[j+1]);
++            }
++            rough[r] = sr*scales_d[r];
++            br = fmaxf(br, rough[r]);
++        }
++        const float Le = br - 3.0f;
++        int32_t * out = dst_d + (size_t) t*(CAP + 1);
++        int count = 0;
++        for (int r = 0; r < ROWS; r++) {
++            if (rough[r] + thr_scale*sigma_d[r] >= Le) {
++                if (count < CAP) out[1 + count] = r;
++                count++;
++            }
++        }
++        out[0] = count;
++        for (int k = count < CAP ? count : CAP; k < CAP; k++) out[1 + k] = 0;
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+@@ -12471,6 +12571,7 @@
+ } ggml_internal_ops[] = {
+     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
++    { "ggml_internal_nemochonk_preselect", ggml_compute_forward_nemochonk_preselect },
+ };
+ 
+ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+diff -ruN a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+--- a/ggml/src/ggml-cuda/common-context.cuh	2026-12-30 11:17:46.666939465 +0200
++++ b/ggml/src/ggml-cuda/common-context.cuh	2026-12-30 06:10:03.626732486 +0200
+@@ -212,6 +212,31 @@
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
++
++    // device workspace of the nemochonk_preselect internal op (B5 M3a 4.3), per device+stream like the
++    // cublas workspaces: allocated on first use and only grown, never per call, so graph capture stays valid
++    void * preselect_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
++    size_t preselect_workspace_sizes[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
++
++    // rough [262144] + partial [1024] + best + margin*||xt|| [n_tokens] + turned x [3072, n_tokens], in floats
++    static size_t preselect_workspace_size(int64_t n_tokens) {
++        return ((size_t) 262144 + 1024 + 1 + (size_t) n_tokens + (size_t) 3072*n_tokens)*sizeof(float);
++    }
++
++    void * preselect_workspace(int64_t n_tokens) {
++        const size_t need = preselect_workspace_size(n_tokens);
++        void * & p = preselect_workspaces[device][curr_stream_no];
++        size_t & sz = preselect_workspace_sizes[device][curr_stream_no];
++        if (sz < need) {
++            ggml_cuda_set_device(device);
++            if (p != nullptr) {
++                CUDA_CHECK(cudaFree(p));
++            }
++            CUDA_CHECK(cudaMalloc(&p, need));
++            sz = need;
++        }
++        return p;
++    }
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+     cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
+ #endif
+diff -ruN a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-30 11:17:53.385563212 +0200
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-30 06:10:04.910918110 +0200
+@@ -1055,6 +1055,9 @@
+             if (cublas_workspaces[i][j] != nullptr) {
+                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+             }
++            if (preselect_workspaces[i][j] != nullptr) {
++                CUDA_CHECK(cudaFree(preselect_workspaces[i][j]));
++            }
+         }
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+         if (cublaslt_handles[i] != nullptr) {
+diff -ruN a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+--- a/ggml/src/ggml-cuda/internal-ops.cu	2026-12-30 11:17:46.681889613 +0200
++++ b/ggml/src/ggml-cuda/internal-ops.cu	2026-12-30 07:34:35.432488981 +0200
+@@ -1123,6 +1123,203 @@
+         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+ }
+ 
++// nemochonk_preselect (B5 M3a 4.2+4.3): in-graph candidate list of the 4-bit rotated output copy.
++// The kernels follow tools/preselect-bench/cand_bench.cpp (verified bit-exact vs the CPU reference
++// dumps cand_ref_m5.bin), the turn of x is the copy_builder.cpp turn_row and the norm is the
++// rough_candidates.cpp float norm of the turned vector.
++//   src: codes I8 [1536, 262144], scales F32 [262144], sigma F32 [262144], x F32 [3072, n_tokens] (unrotated)
++//   dst: I32 [4097, n_tokens]: [0,t] = collected count (may exceed CAP), [1..CAP,t] = row ids, padded with 0
++// All launch sizes are fixed per op shape (n_tokens is part of the shape); the workspace is the
++// per-stream buffer of the backend context, allocated on first use, never per call (replay-recordable).
++#define NEMOCHONK_PRESELECT_ROWS 262144
++#define NEMOCHONK_PRESELECT_COLS 3072
++#define NEMOCHONK_PRESELECT_CAP   4096
++#define NEMOCHONK_PRESELECT_NBLK 1024
++#define NEMOCHONK_PRESELECT_MARGIN 5.0f
++#define NEMOCHONK_PRESELECT_L_OFF 3.0f
++
++__device__ inline uint32_t nemochonk_preselect_m5_sign(uint32_t i) {
++    i *= 0x9e3779b1u; i ^= i >> 15; i *= 0x85ebca77u; i ^= i >> 13;
++    return i >> 31;
++}
++
++// turn of one 3072-value row: sign flips + 1024-block butterfly /32 + 3-block mean-proj
++// (copy_builder.cpp turn_row, stage order and float operation order unchanged)
++__global__ void nemochonk_preselect_turn(const float * __restrict__ x, float * __restrict__ xt) {
++    __shared__ float v[NEMOCHONK_PRESELECT_COLS];
++    const int t = blockIdx.x;
++    for (int i = threadIdx.x; i < NEMOCHONK_PRESELECT_COLS; i += blockDim.x) {
++        v[i] = x[(size_t) t*NEMOCHONK_PRESELECT_COLS + i];
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < NEMOCHONK_PRESELECT_COLS; i += blockDim.x) {
++        if (nemochonk_preselect_m5_sign(i)) v[i] = -v[i];
++    }
++    __syncthreads();
++    // butterfly stages s = 1..512: the pairs (j, j+s) with (j mod 1024) mod (2s) < s, disjoint within a stage
++    for (int s = 1; s < 1024; s <<= 1) {
++        for (int j = threadIdx.x; j < NEMOCHONK_PRESELECT_COLS; j += blockDim.x) {
++            if ((j % 1024) % (2*s) < s) {
++                const float a = v[j], b = v[j + s];
++                v[j] = a + b; v[j + s] = a - b;
++            }
++        }
++        __syncthreads();
++    }
++    for (int i = threadIdx.x; i < NEMOCHONK_PRESELECT_COLS; i += blockDim.x) {
++        v[i] /= 32.0f;
++    }
++    __syncthreads();
++    // 3-block mean projection, per column i the sum order is block 0, 1, 2 as in turn_row
++    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
++        float mean = v[i] + v[1024 + i];
++        mean += v[2048 + i];
++        mean *= 2.0f/3.0f;
++        v[i]      -= mean;
++        v[1024+i] -= mean;
++        v[2048+i] -= mean;
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < NEMOCHONK_PRESELECT_COLS; i += blockDim.x) {
++        xt[(size_t) t*NEMOCHONK_PRESELECT_COLS + i] = v[i];
++    }
++}
++
++// margin*||xt|| per token: the float norm of the turned vector, accumulated in double like cand_bench.cpp
++__global__ void nemochonk_preselect_norm(const float * __restrict__ xt, float * __restrict__ margin_nx) {
++    const int t = blockIdx.x;
++    if (threadIdx.x != 0) {
++        return;
++    }
++    const float * v = xt + (size_t) t*NEMOCHONK_PRESELECT_COLS;
++    double s = 0.0;
++    for (int j = 0; j < NEMOCHONK_PRESELECT_COLS; j++) {
++        s += (double) v[j]*(double) v[j];
++    }
++    margin_nx[t] = NEMOCHONK_PRESELECT_MARGIN*(float) sqrt(s);
++}
++
++// zero the counts and pre-fill the id slots with 0 (the padding of slots count..CAP-1 stays 0)
++__global__ void nemochonk_preselect_init(int32_t * __restrict__ dst, int64_t total) {
++    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x*blockDim.x) {
++        dst[i] = 0;
++    }
++}
++
++// ---- 1. rough score (cand_bench.cpp rough_kernel, reading the turned input) ----
++__global__ void nemochonk_preselect_rough(const uint8_t * __restrict__ codes,
++                                          const float * __restrict__ scales,
++                                          const float * __restrict__ xt,
++                                          float * __restrict__ out) {
++    __shared__ float xs[NEMOCHONK_PRESELECT_COLS];
++    for (int i = threadIdx.x; i < NEMOCHONK_PRESELECT_COLS; i += blockDim.x) xs[i] = xt[i];
++    __syncthreads();
++    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int lane = threadIdx.x & 31;
++    if (warp >= NEMOCHONK_PRESELECT_ROWS) return;
++    const uint8_t * c = codes + (size_t) warp*(NEMOCHONK_PRESELECT_COLS/2);
++    float acc = 0.0f;
++    for (int i = lane; i < NEMOCHONK_PRESELECT_COLS/2; i += 32) {
++        uint8_t b = c[i];
++        int lo = (b & 0xF) - 8;
++        int hi = (b >> 4) - 8;
++        acc += (float) lo * xs[2*i] + (float) hi * xs[2*i + 1];
++    }
++    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffffffffffull, acc, s);
++    if (lane == 0) out[warp] = acc * scales[warp];
++}
++
++// ---- 2. two-stage max reduce (cand_bench.cpp) ----
++__global__ void nemochonk_preselect_reduce_max_1(const float * __restrict__ in, float * __restrict__ partial) {
++    __shared__ float sh[256];
++    const int tid = threadIdx.x;
++    float m = -1e30f;
++    for (int r = blockIdx.x*256 + tid; r < NEMOCHONK_PRESELECT_ROWS; r += NEMOCHONK_PRESELECT_NBLK*256) m = fmaxf(m, in[r]);
++    sh[tid] = m;
++    __syncthreads();
++    for (int s = 128; s > 0; s >>= 1) {
++        if (tid < s) sh[tid] = fmaxf(sh[tid], sh[tid + s]);
++        __syncthreads();
++    }
++    if (tid == 0) partial[blockIdx.x] = sh[0];
++}
++
++__global__ void nemochonk_preselect_reduce_max_2(const float * __restrict__ partial, float * __restrict__ best) {
++    __shared__ float sh[NEMOCHONK_PRESELECT_NBLK];
++    const int tid = threadIdx.x;
++    sh[tid] = partial[tid];
++    __syncthreads();
++    for (int s = NEMOCHONK_PRESELECT_NBLK/2; s > 0; s >>= 1) {
++        if (tid < s) sh[tid] = fmaxf(sh[tid], sh[tid + s]);
++        __syncthreads();
++    }
++    if (tid == 0) *best = sh[0];
++}
++
++// ---- 3. candidate select (cand_bench.cpp select_kernel, fixed cap, atomic count in dst[0]) ----
++__global__ void nemochonk_preselect_select(const float * __restrict__ rough,
++                                           const float * __restrict__ sigma,
++                                           const float * __restrict__ best,
++                                           const float * __restrict__ margin_nx, // margin*||xt|| of this token
++                                           int32_t * __restrict__ out) {         // [CAP+1] of this token
++    const float thr = *best - NEMOCHONK_PRESELECT_L_OFF;
++    const float mnx = *margin_nx;
++    for (int r = blockIdx.x*256 + threadIdx.x; r < NEMOCHONK_PRESELECT_ROWS; r += NEMOCHONK_PRESELECT_NBLK*256) {
++        if (rough[r] + mnx*sigma[r] >= thr) {
++            const uint32_t pos = atomicAdd((uint32_t *) out, 1u);
++            if (pos < NEMOCHONK_PRESELECT_CAP) out[1 + pos] = (int32_t) r;
++        }
++    }
++}
++
++static bool ggml_cuda_nemochonk_preselect_supported(const ggml_tensor * op) {
++    const ggml_tensor * codes  = op->src[0];
++    const ggml_tensor * scales = op->src[1];
++    const ggml_tensor * sigma  = op->src[2];
++    const ggml_tensor * x      = op->src[3];
++    return codes != nullptr && scales != nullptr && sigma != nullptr && x != nullptr &&
++        codes->type == GGML_TYPE_I8 && codes->ne[0] == NEMOCHONK_PRESELECT_COLS/2 &&
++        codes->ne[1] == NEMOCHONK_PRESELECT_ROWS && ggml_is_contiguous(codes) &&
++        scales->type == GGML_TYPE_F32 && scales->ne[0] == NEMOCHONK_PRESELECT_ROWS && ggml_is_contiguous(scales) &&
++        sigma->type == GGML_TYPE_F32 && sigma->ne[0] == NEMOCHONK_PRESELECT_ROWS && ggml_is_contiguous(sigma) &&
++        x->type == GGML_TYPE_F32 && x->ne[0] == NEMOCHONK_PRESELECT_COLS && x->ne[1] >= 1 &&
++        x->ne[2]*x->ne[3] == 1 && ggml_is_contiguous(x) &&
++        op->type == GGML_TYPE_I32 && op->ne[0] == NEMOCHONK_PRESELECT_CAP + 1 && op->ne[1] == x->ne[1] &&
++        ggml_is_contiguous(op);
++}
++
++void ggml_cuda_nemochonk_preselect(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * scales = dst->src[1];
++    const ggml_tensor * sigma  = dst->src[2];
++    const ggml_tensor * x      = dst->src[3];
++    const int n_tokens = (int) x->ne[1];
++
++    float * ws = (float *) ctx.preselect_workspace(n_tokens);
++    float * rough   = ws;
++    float * partial = rough   + NEMOCHONK_PRESELECT_ROWS;
++    float * best    = partial + NEMOCHONK_PRESELECT_NBLK;
++    float * margin_nx = best  + 1;
++    float * xt      = margin_nx + n_tokens;
++
++    cudaStream_t stream = ctx.stream();
++    int32_t * dst_d = (int32_t *) dst->data;
++
++    nemochonk_preselect_init<<<(n_tokens*(NEMOCHONK_PRESELECT_CAP + 1) + 255)/256, 256, 0, stream>>>(
++        dst_d, (int64_t) n_tokens*(NEMOCHONK_PRESELECT_CAP + 1));
++    nemochonk_preselect_turn<<<n_tokens, 256, 0, stream>>>((const float *) x->data, xt);
++    nemochonk_preselect_norm<<<n_tokens, 32, 0, stream>>>(xt, margin_nx);
++    for (int t = 0; t < n_tokens; t++) {
++        nemochonk_preselect_rough<<<(NEMOCHONK_PRESELECT_ROWS + 7)/8, 256, 0, stream>>>(
++            (const uint8_t *) codes->data, (const float *) scales->data, xt + (size_t) t*NEMOCHONK_PRESELECT_COLS, rough);
++        nemochonk_preselect_reduce_max_1<<<NEMOCHONK_PRESELECT_NBLK, 256, 0, stream>>>(rough, partial);
++        nemochonk_preselect_reduce_max_2<<<1, NEMOCHONK_PRESELECT_NBLK, 0, stream>>>(partial, best);
++        nemochonk_preselect_select<<<NEMOCHONK_PRESELECT_NBLK, 256, 0, stream>>>(
++            rough, (const float *) sigma->data, best, margin_nx + t, dst_d + (size_t) t*(NEMOCHONK_PRESELECT_CAP + 1));
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ struct ggml_cuda_internal_op {
+     const char * id;
+     bool (*supported)(const ggml_tensor * op);
+@@ -1149,6 +1346,7 @@
+     { "ggml_internal_fitq_encode",  ggml_cuda_fitq_encode_supported,           ggml_cuda_fitq_encode           },
+     { "ggml_internal_fitq_decode",  ggml_cuda_fitq_decode_supported,           ggml_cuda_fitq_decode           },
+     { "ggml_internal_fitq_rows",    ggml_cuda_fitq_rows_supported,             ggml_cuda_fitq_rows             },
++    { "ggml_internal_nemochonk_preselect", ggml_cuda_nemochonk_preselect_supported, ggml_cuda_nemochonk_preselect },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
+diff -ruN a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp	2026-12-30 11:17:46.405657021 +0200
++++ b/src/llama-context.cpp	2026-12-30 08:22:48.769118937 +0200
+@@ -3678,6 +3678,7 @@
+         /*.output_part =*/ &output_part,
+         /*.n_part_first =*/ output_part.n_first,
+         /*.n_part_ids  =*/ (int64_t) output_part.ids.size(),
++        /*.preselect_allowed =*/ preselect_allowed, // B5 M3a M3c sampler-safety gate
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
+@@ -3727,7 +3728,25 @@
+ 
+     copy_experts.reset();
+ 
++    // B5 investigation (LLAMA_NODE_TIMING=1, inert otherwise): log per eval the graph node
++    // count and the host/device time split of the graph compute. host_ms is the host wall
++    // time of the async submit (scheduler + kernel enqueue); dev_ms is the wall time until
++    // the scheduler drain, ~= device busy time because the GPU is the bottleneck. The drain
++    // sync only moves the per-eval sync the server already does before sampling
++    // (server-context.cpp llama_synchronize) earlier within the same eval.
++    static const bool node_timing = getenv("LLAMA_NODE_TIMING") != nullptr;
++    const int64_t nt_t0 = node_timing ? ggml_time_us() : 0;
++
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
++
++    if (node_timing) {
++        const int64_t nt_t1 = ggml_time_us();
++        ggml_backend_sched_synchronize(sched.get());
++        const int64_t nt_t2 = ggml_time_us();
++        fprintf(stderr, "nodetiming: nodes=%d host_ms=%.3f dev_ms=%.3f\n",
++                ggml_graph_n_nodes(gf), (nt_t1 - nt_t0)/1000.0, (nt_t2 - nt_t0)/1000.0);
++    }
++
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+     }
+@@ -4906,6 +4925,10 @@
+     return res;
+ }
+ 
++void llama_context::set_preselect_allowed(bool allowed) {
++    preselect_allowed = allowed;
++}
++
+ bool llama_context::set_output_part(int32_t n_first, const llama_token * ids, int32_t n_ids) {
+     const int32_t n_vocab = model.vocab.n_tokens();
+     if (n_first <= 0) {
+@@ -6136,6 +6159,11 @@
+     return ctx->set_output_part(n_first, ids, n_ids);
+ }
+ 
++// B5 M3a M3c: host-side sampler-safety gate for the preselect graph path (see llama-ext.h)
++void llama_set_preselect_allowed(struct llama_context * ctx, bool allowed) {
++    ctx->set_preselect_allowed(allowed);
++}
++
+ void llama_test_set_second_always(struct llama_context * ctx, bool value) {
+     ctx->set_second_always(value);
+ }
+diff -ruN a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h	2026-12-30 11:17:46.416720503 +0200
++++ b/src/llama-context.h	2026-12-30 06:28:34.805750352 +0200
+@@ -226,6 +226,10 @@
+     void set_io_engine_cpu_batch(uint32_t value);
+     void io_engine_settle();
+     bool set_output_part(int32_t n_first, const llama_token * ids, int32_t n_ids);
++    // B5 M3a M3c: host-side sampler-safety gate for the preselect graph path (see llama-ext.h).
++    // false (default): this context evaluates the full output layer; true: the preselect path
++    // may be used for evals whose batch sampling configuration is provably compatible.
++    void set_preselect_allowed(bool allowed);
+     void set_guess_fetch(bool value);
+     void set_second_always(bool value);
+ 
+@@ -437,6 +441,10 @@
+ 
+     llama_output_part output_part; // see llama_set_output_part()
+ 
++    // B5 M3a M3c: sampler-safety gate for the preselect graph path (see llama_set_preselect_allowed).
++    // false by default: the full output layer is used unless a host gate proves the batch compatible.
++    bool preselect_allowed = false;
++
+     // sequence embeddings output (map of [n_embd] vectors)
+     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
+     std::map<llama_seq_id, std::vector<float>> embd_seq;
+diff -ruN a/src/llama-ext.h b/src/llama-ext.h
+--- a/src/llama-ext.h	2026-12-30 11:17:46.404730629 +0200
++++ b/src/llama-ext.h	2026-12-30 06:28:51.707243460 +0200
+@@ -245,6 +245,13 @@
+ // n_first = 0: all tokens. false if that is not possible
+ LLAMA_API bool llama_set_output_part(struct llama_context * ctx, int32_t n_first, const llama_token * ids, int32_t n_ids);
+ 
++// B5 M3a M3c: host-side sampler-safety gate for the preselect graph path.
++// false (default): this context evaluates the full output layer; true: the preselect path
++// may be used for evals whose batch sampling configuration is provably compatible with the
++// -INFINITY masking of non-candidate rows. Host gates (e.g. the server) set this per eval
++// batch; frontends that do not evaluate it keep the safe default (full layer).
++LLAMA_API void llama_set_preselect_allowed(struct llama_context * ctx, bool allowed);
++
+ // for tests: guess the experts, but do not fetch them
+ // Useful for testing purposes.
+ LLAMA_API void llama_test_set_guess_fetch(struct llama_context * ctx, bool value);
+diff -ruN a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp	2026-12-30 11:17:46.407111138 +0200
++++ b/src/llama-graph.cpp	2026-12-30 07:49:24.442205360 +0200
+@@ -1985,6 +1985,67 @@
+     return res;
+ }
+ 
++// B5 M3a 4.4: the preselect variant of build_output_part. The candidate ids come from the
++// nemochonk_preselect op output tensor (I32 [CAP+1, n_out], count in row 0, row ids in rows
++// 1..CAP, padding 0) instead of the host output_part struct. Row 0 is always computed exactly;
++// the padding writes of row 0 repeat the same logit (the mul_mat_id value of row 0).
++// Q8_0 keeps n_first=1 with mul_mat_id+set_rows. A FITQ weight (with its per-row .scale
++// tensor) mirrors build_output_part's FITQ branch: n_first=16 (the fitq gemv works on
++// 16-row strips) with the scale view, and the candidate rows go through the
++// ggml_internal_fitq_rows custom op, which skips row <= 0 (the padding) and is bit-identical
++// to the mul_mat path (tests/test-fitq.cpp test_rows). The sidecar manifest check in
++// load_tensors_preselect ties the sidecar to the weight type, so both branches read the
++// weight the sidecar was built from. FITQ needs a backend with ggml_internal_fitq_rows
++// (GPU only - there is no CPU implementation); on a CPU device fall back to the full layer.
++ggml_tensor * llm_graph_context::build_output_preselect(
++          ggml_tensor * w,
++          ggml_tensor * cur,
++          ggml_tensor * ids) const {
++    const int64_t n_vocab = model.vocab.n_tokens();
++    const int64_t n_out   = cur->ne[1];
++    constexpr int64_t CAP = 4096; // see nemochonk_preselect in ggml-cuda/internal-ops.cu
++    if (w != model.output || w->ne[1] != n_vocab || ggml_n_dims(w) != 2 ||
++            ggml_n_dims(cur) > 2 || n_out < 1 || n_out > 4 || ids == nullptr || ids->type != GGML_TYPE_I32 ||
++            ids->ne[0] != CAP + 1 || ids->ne[1] != n_out ||
++            get_input_scale(w) != nullptr ||
++            std::any_of(loras->begin(), loras->end(), [&](const auto & lora) { return lora.first->get_weight(w) != nullptr; })) {
++        return nullptr;
++    }
++
++    // FITQ: 16 rows at a time, with a scale for each row (build_output_part's FITQ branch)
++    ggml_tensor * scale = get_weight_scale(w);
++    const bool is_fitq  = w->type >= GGML_TYPE_FQ0P5 && w->type <= GGML_TYPE_FQ6;
++    const ggml_backend_dev_t dev = w->buffer != nullptr ?
++        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) : nullptr;
++    const bool fitq_ok = is_fitq && scale != nullptr && ggml_nelements(scale) == n_vocab &&
++        dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
++    if ((scale != nullptr) != fitq_ok || (scale == nullptr && w->type != GGML_TYPE_Q8_0)) {
++        return nullptr; // a scale without a usable FITQ weight, or no scale without Q8_0: full layer
++    }
++    const int64_t n_first = fitq_ok ? 16 : 1;
++
++    cur = build_hadamard_input(w, cur);
++    ggml_tensor * first = ggml_mul_mat_ext(ctx0, ggml_view_2d(ctx0, w, w->ne[0], n_first, w->nb[1], 0), cur,
++        scale ? ggml_view_1d(ctx0, scale, n_first, 0) : nullptr, nullptr);
++    ggml_tensor * rest  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab - n_first, n_out), -INFINITY);
++    ggml_tensor * res   = ggml_concat(ctx0, first, rest, 0);
++
++    // the op output holds the count in row 0; the candidate ids are the rows 1..CAP
++    ggml_tensor * ids_v = ggml_view_2d(ctx0, ids, CAP, n_out, ids->nb[1], sizeof(int32_t));
++
++    if (scale) {
++        // FITQ candidate rows, in place into the -INFINITY-filled result (build_output_part's branch)
++        ggml_tensor * args[4] = { w, cur, scale, ids_v };
++        return ggml_custom_inplace(ctx0, res, args, 4, nullptr, 1, const_cast<char *>("ggml_internal_fitq_rows"));
++    }
++
++    // each row of w is an expert of one row
++    ggml_tensor * x = ggml_mul_mat_id(ctx0, ggml_reshape_3d(ctx0, w, w->ne[0], 1, n_vocab), ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, n_out), ids_v);
++    res = ggml_set_rows(ctx0, ggml_reshape_3d(ctx0, res, 1, n_vocab, n_out), x, ids_v);
++    res = ggml_reshape_2d(ctx0, res, n_vocab, n_out);
++    return res;
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
+diff -ruN a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h	2026-12-30 11:17:46.404058735 +0200
++++ b/src/llama-graph.h	2026-12-30 06:28:38.365199313 +0200
+@@ -995,6 +995,9 @@
+     int64_t n_part_first = 0; // its sizes when the graph was built
+     int64_t n_part_ids   = 0;
+ 
++    // B5 M3a M3c: sampler-safety gate of the context when the graph was built (see llama-context.h)
++    bool preselect_allowed = true;
++
+     static bool samplers_equal(
+           const std::map<llama_seq_id, llama_sampler *> & lhs,
+           const std::map<llama_seq_id, llama_sampler *> & rhs) {
+@@ -1091,6 +1094,7 @@
+             h_nextn_src   == other.h_nextn_src   &&
+             n_part_first  == other.n_part_first  &&
+             n_part_ids    == other.n_part_ids    &&
++            preselect_allowed == other.preselect_allowed &&
+             model == other.model &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+@@ -1335,6 +1339,15 @@
+               ggml_tensor * w,
+               ggml_tensor * cur) const;
+ 
++    // the scores of the preselect candidate rows, the others are -inf; row 0 is always exact.
++    // ids is the nemochonk_preselect op output (I32 [CAP+1, n_out], the collected count in row 0,
++    // the candidate row ids in rows 1..CAP, padding 0); CAP = 4096, see ggml-cuda/internal-ops.cu.
++    // nullptr if the guards do not hold (see build_output_part) or w is not Q8_0.
++    ggml_tensor * build_output_preselect(
++              ggml_tensor * w,
++              ggml_tensor * cur,
++              ggml_tensor * ids) const;
++
+     // do mat_mul, while optionally apply lora and the weight scale
+     ggml_tensor * build_lora_mm(
+               ggml_tensor * w,
+diff -ruN a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp	2026-12-30 11:17:46.406472049 +0200
++++ b/src/llama-model.cpp	2026-12-30 07:49:16.783061172 +0200
+@@ -35,6 +35,7 @@
+ #include <cstring>
+ #include <cmath>
+ #include <functional>
++#include <fstream>
+ #include <map>
+ #include <numeric>
+ #include <regex>
+@@ -2229,6 +2230,7 @@
+     }
+ 
+     load_tensors_hadamard();
++    load_tensors_preselect();
+ 
+     return true;
+ }
+@@ -2585,6 +2587,152 @@
+             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+ }
+ 
++// B5 M3a 4.1: env-gated sidecar copy of the output weight. With LLAMA_PRESELECT=1 and
++// LLAMA_PRESELECT_DIR set, load the prebuilt raw files codes4.bin (uint8, 2 nibbles/byte,
++// ne = [1536, 262144]), scales4.bin and sigma4.bin (float32, ne = [262144]) from that
++// directory and upload them as tensors on the output weight's buffer type. Inert otherwise.
++void llama_model_base::load_tensors_preselect() {
++    const char * on  = getenv("LLAMA_PRESELECT");
++    const char * dir = getenv("LLAMA_PRESELECT_DIR");
++    if (on == nullptr || strcmp(on, "1") != 0 || dir == nullptr || *dir == '\0') {
++        return;
++    }
++    // a draft instance shares the main model's tensors (share_tensor in load_arch_tensors);
++    // only the main model owns the sidecar copy
++    if (params.model_main != nullptr) {
++        return;
++    }
++    if (arch != LLM_ARCH_NEMOCHONK || output == nullptr) {
++        return;
++    }
++    if (output->ne[0] != 3072 || output->ne[1] != 262144 || output->buffer == nullptr) {
++        throw std::runtime_error(format("preselect: unexpected output weight geometry %lld x %lld",
++                (long long) output->ne[0], (long long) output->ne[1]));
++    }
++
++    const size_t n_rows = 262144, row_bytes = 1536;
++    const std::string dir_str(dir);
++
++    // Phase B: when the directory holds a source.txt manifest it must describe THIS
++    // model's output tensor (type, shape, raw byte size) - a sidecar built from another
++    // weight gives wrong logits, so a mismatch fails loudly instead of loading. A missing
++    // manifest is a legacy directory: keep loading but say the sidecar is unverified.
++    {
++        std::ifstream f(dir_str + "/source.txt");
++        if (!f) {
++            LLAMA_LOG_WARN("preselect: no source.txt in %s - sidecar unverified (legacy directory)\n", dir);
++        } else {
++            std::string type_name, line;
++            int64_t ne0 = -1, ne1 = -1;
++            size_t raw_bytes = 0;
++            bool have_raw = false;
++            while (std::getline(f, line)) {
++                const auto field = [&](const char * key) -> std::string {
++                    if (line.rfind(key, 0) != 0) {
++                        return {};
++                    }
++                    size_t b = strlen(key);
++                    while (b < line.size() && line[b] == ' ') {
++                        b++;
++                    }
++                    return line.substr(b);
++                };
++                if (const std::string v = field("tensor_type:"); !v.empty()) {
++                    type_name = v.substr(0, v.find_first_of(" \t("));
++                } else if (const std::string v = field("shape:"); !v.empty()) {
++                    const auto num = [&](const char * tag) -> int64_t {
++                        const size_t p = v.find(tag);
++                        return p == std::string::npos ? -1 : std::atoll(v.c_str() + p + strlen(tag));
++                    };
++                    ne0 = num("ne[0]=");
++                    ne1 = num("ne[1]=");
++                } else if (const std::string v = field("raw_weight_bytes:"); !v.empty()) {
++                    raw_bytes = std::strtoull(v.c_str(), nullptr, 10);
++                    have_raw = true;
++                }
++            }
++            const char * want_type = ggml_type_name(output->type);
++            if (type_name != want_type || ne0 != output->ne[0] || ne1 != output->ne[1] || !have_raw ||
++                    raw_bytes != ggml_nbytes(output)) {
++                throw std::runtime_error(format(
++                    "preselect: %s/source.txt describes %s [%lld, %lld] %zu bytes but this model's "
++                    "output.weight is %s [%lld, %lld] %zu bytes - wrong sidecar, refusing to load",
++                    dir, type_name.c_str(), (long long) ne0, (long long) ne1, raw_bytes,
++                    want_type, (long long) output->ne[0], (long long) output->ne[1], ggml_nbytes(output)));
++            }
++        }
++    }
++
++    const auto load_file = [&](const char * name, size_t expected) {
++        const std::string path = dir_str + "/" + name;
++        std::ifstream f(path, std::ios::binary | std::ios::ate);
++        if (!f) {
++            throw std::runtime_error(format("preselect: cannot open %s", path.c_str()));
++        }
++        const std::streamoff size = f.tellg();
++        if (size != (std::streamoff) expected) {
++            throw std::runtime_error(format("preselect: %s is %lld bytes, expected %zu",
++                    path.c_str(), (long long) size, expected));
++        }
++        std::vector<uint8_t> data(expected);
++        f.seekg(0);
++        f.read(reinterpret_cast<char *>(data.data()), expected);
++        if (!f) {
++            throw std::runtime_error(format("preselect: failed to read %s", path.c_str()));
++        }
++        return data;
++    };
++
++    std::vector<uint8_t> codes  = load_file("codes4.bin",  n_rows * row_bytes);
++    std::vector<uint8_t> scales = load_file("scales4.bin", n_rows * sizeof(float));
++    std::vector<uint8_t> sigma  = load_file("sigma4.bin",  n_rows * sizeof(float));
++
++    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
++    // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            buft = ggml_backend_dev_buffer_type(dev);
++        }
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 3,
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    if (!ctx) {
++        throw std::runtime_error("preselect: failed to create context");
++    }
++
++    ggml_tensor * codes_t  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8,  row_bytes, n_rows);
++    ggml_tensor * scales_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_rows);
++    ggml_tensor * sigma_t  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_rows);
++    ggml_set_name(codes_t,  "preselect.codes");
++    ggml_set_name(scales_t, "preselect.scales");
++    ggml_set_name(sigma_t,  "preselect.sigma");
++
++    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
++    if (!buffer) {
++        throw std::runtime_error(format("preselect: unable to allocate %s buffer", ggml_backend_buft_name(buft)));
++    }
++    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    ggml_backend_tensor_set(codes_t,  codes.data(),  0, codes.size());
++    ggml_backend_tensor_set(scales_t, scales.data(), 0, scales.size());
++    ggml_backend_tensor_set(sigma_t,  sigma.data(),  0, sigma.size());
++
++    std::vector<ggml_backend_buffer_ptr> buffers;
++    buffers.emplace_back(std::move(buffer));
++    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
++
++    preselect_codes  = codes_t;
++    preselect_scales = scales_t;
++    preselect_sigma  = sigma_t;
++
++    LLAMA_LOG_INFO("preselect: loaded sidecar copy codes=403MB scales=1MB sigma=1MB from %s\n", dir);
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+diff -ruN a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h	2026-12-30 11:17:46.404005525 +0200
++++ b/src/llama-model.h	2026-12-30 05:54:59.886604632 +0200
+@@ -864,6 +864,10 @@
+     struct ggml_tensor * output_norm_b   = nullptr;
+     struct ggml_tensor * output          = nullptr;
+     struct ggml_tensor * output_b        = nullptr;
++    // B5 M3a 4.1: env-gated LLAMA_PRESELECT sidecar copy of the output weight (see load_tensors_preselect)
++    struct ggml_tensor * preselect_codes  = nullptr;
++    struct ggml_tensor * preselect_scales = nullptr;
++    struct ggml_tensor * preselect_sigma  = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+     // NextN/MTP model-level projections
+@@ -1167,6 +1171,9 @@
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard();
+ 
++    // helper: load the env-gated LLAMA_PRESELECT sidecar copy (codes4/scales4/sigma4 raw files)
++    void load_tensors_preselect();
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 
+diff -ruN a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp	2026-12-30 11:17:46.405899696 +0200
++++ b/src/llama-moe-cache.cpp	2026-12-30 05:21:07.041253713 +0200
+@@ -4179,6 +4179,17 @@
+         if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, elsewhere, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
++        if (getenv("LLAMA_MOE_STATS")) {
++            static uint64_t st_lookups = 0, st_hit = 0, st_sel = 0;
++            st_lookups++; st_hit += n_hit; st_sel += ids.size();
++            if (st_lookups % 256 == 0) {
++                fprintf(stderr, "MOESTATS lookups=%llu selected=%llu hit=%llu miss=%llu miss_rate=%.4f last_layer=%d last_tokens=%lld\n",
++                        (unsigned long long) st_lookups, (unsigned long long) st_sel,
++                        (unsigned long long) st_hit, (unsigned long long) (st_sel - st_hit),
++                        st_sel ? (double) (st_sel - st_hit) / (double) st_sel : 0.0,
++                        (int) il, (long long) n_tokens);
++            }
++        }
+         if (there != nullptr) {
+             second->compute(il, pairs);
+         }
+diff -ruN a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+--- a/src/models/nemochonk.cpp	2026-12-30 11:17:53.388250451 +0200
++++ b/src/models/nemochonk.cpp	2026-12-30 07:49:30.990345342 +0200
+@@ -3,6 +3,8 @@
+ #include "llama-memory-recurrent.h"
+ #include "llama-moe-cache.h"
+ 
++#include <cstdlib>
++
+ // what each token sees of the cache
+ class llm_graph_input_kv_visible : public llm_graph_input_i {
+ public:
+@@ -248,7 +250,31 @@
+     }
+     cb(x, "result_norm", -1);
+     res->t_embd = x;
+-    res->t_logits = build_lora_mm(model.output, x);
++    // B5 M3a 4.4: with the sidecar loaded (4.1) and decode-sized shapes, the logits come from the
++    // preselect op -> candidate ids -> exact rescore of only those rows (build_output_preselect).
++    // Anything else keeps the full output layer. Check mode (LLAMA_PRESELECT_CHECK) additionally
++    // builds the full-layer logits beside the part logits for a bit-exact host comparison.
++    ggml_tensor * logits = nullptr;
++    if (model.preselect_codes != nullptr && params.preselect_allowed && x->ne[1] >= 1 && x->ne[1] <= 4) {
++        // The sidecar stores turn(W rows) and the op's rough pass computes turn(input), so the
++        // op must read the same transformed input the output matmul uses - for a
++        // prism.hadamard-folded weight (the FITQ files) that is v = H*(D*x), for a plain weight
++        // it is x itself. build_hadamard_input caches per (input, rotation) on the graph
++        // result, so the transform inside build_output_preselect below reuses this exact
++        // tensor: one transform, shared by the op and the rescore.
++        ggml_tensor * cur_mm = build_hadamard_input(model.output, x);
++        ggml_tensor * args[4] = { model.preselect_codes, model.preselect_scales, model.preselect_sigma, cur_mm };
++        ggml_tensor * ids = ggml_custom_4d(ctx0, GGML_TYPE_I32, 4097, x->ne[1], 1, 1, args, 4, nullptr, 1,
++                                           (void *) "ggml_internal_nemochonk_preselect"); // 4097 = CAP+1
++        logits = build_output_preselect(model.output, x, ids);
++        if (logits != nullptr && getenv("LLAMA_PRESELECT_CHECK") != nullptr) {
++            ggml_tensor * full = build_lora_mm(model.output, x);
++            cb(full, "result_output_full", -1);
++            ggml_build_forward_expand(gf, full);
++            cb(ids, "preselect_ids", -1);
++        }
++    }
++    res->t_logits = logits != nullptr ? logits : build_lora_mm(model.output, x);
+     cb(res->t_logits, "result_output", -1);
+ }
+ 
+diff -ruN a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp	2026-12-30 11:17:46.389381979 +0200
++++ b/tools/server/server-context.cpp	2026-12-30 06:36:41.235503027 +0200
+@@ -330,6 +330,9 @@
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
++    // B5 M3a M3c: the sampler-safety gate decision was already logged for this request
++    bool preselect_gate_logged = false;
++
+     size_t last_nl_pos = 0;
+ 
+     common_chat_input generated;
+@@ -1088,6 +1091,47 @@
+ // server_context_impl (private implementation)
+ //
+ 
++// B5 M3a M3c: host-side sampler-safety gate for the preselect graph path.
++// Returns the first rule that makes the sampling configuration incompatible with the
++// -INFINITY masking of non-candidate rows of the preselect logits (nullptr when the
++// configuration is provably compatible). Conservative: when in doubt, the full layer is used.
++// Semantics (verified against src/llama-sampler.cpp): min_p keeps rows with
++// logit >= max_logit + ln(min_p); our guarantee covers every row with exact >= max - 3.0, so
++// min_p >= exp(-3) = 0.049787 keeps a subset of the candidates (safe), while min_p < 0.049787
++// (including 0 = disabled, which samples the full softmax when temperature > 0) can keep rows
++// below max - 3.0 (unsafe). LLAMA_PRESELECT_UNSAFE is not needed any more with the corrected
++// rule; LLAMA_PRESELECT_FORCE=1 disables the whole gate (benchmarking only, unsafe).
++static const char * preselect_incompatible_reason(const common_params_sampling & s) {
++    if (!s.logit_bias.empty()) return "logit_bias";
++    if (!s.grammar.empty()) return "grammar";
++    if (s.mirostat != 0) return "mirostat";
++    if (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f || s.dry_multiplier != 0.0f)
++        return "penalties";
++    if (s.n_probs > 0) return "probabilities";
++    // conservative extras: full-distribution samplers not listed in the chunk spec
++    if (s.xtc_probability > 0.0f) return "xtc";
++    if (s.top_n_sigma > 0.0f) return "top_n_sigma";
++    if (s.adaptive_target >= 0.0f) return "adaptive";
++    if (s.dynatemp_range > 0.0f) return "dynatemp";
++    if (s.temp <= 0.0f) return nullptr; // greedy argmax: the argmax row is guaranteed collected
++    // temperature > 0: the kept set must be a subset of the candidate rows. Two envelopes:
++    //  - min_p envelope: min_p >= exp(-3) keeps a subset of the rows within 3.0 of max, so the
++    //    kept set stays within the candidates; top_k may have any value (it only intersects the
++    //    kept set further), but min_keep must be 0 (it can force-keep rows below the threshold)
++    //    and top_p/typical_p must be disabled (a flat tail can reach below max - 3.0).
++    //  - near-greedy envelope: top_k == 1 keeps only the argmax row (top_k <= 0 disables the
++    //    filter and is NOT argmax-like), with min_p disabled and top_p/typical_p disabled.
++    const bool min_p_envelope = s.min_p >= 0.049787f && s.min_keep == 0 && s.top_p >= 1.0f && s.typ_p >= 1.0f;
++    const bool near_greedy   = s.top_k == 1 && s.min_p == 0.0f && s.top_p >= 1.0f && s.typ_p >= 1.0f;
++    if (min_p_envelope || near_greedy) return nullptr;
++    if (s.min_p < 0.049787f) return s.min_p <= 0.0f ? "min_p (disabled, full distribution)" : "min_p (too small)";
++    if (s.min_keep > 0) return "min_keep";
++    if (s.top_p < 1.0f) return "top_p";
++    if (s.typ_p < 1.0f) return "typical_p";
++    // no tail_free sampler in this fork
++    return "min_p";
++}
++
+ struct server_context_impl {
+     friend struct server_context;
+ 
+@@ -2179,6 +2223,16 @@
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        // B5 M3a M3c: log the sampler-safety gate decision once per request
++        if (slot.task == nullptr || slot.task->id != task.id) {
++            slot.preselect_gate_logged = false;
++        }
++        if (!slot.preselect_gate_logged && getenv("LLAMA_PRESELECT_FORCE") == nullptr) {
++            if (const char * reason = preselect_incompatible_reason(task.params.sampling)) {
++                fprintf(stderr, "preselect: request uses full layer (reason: %s)\n", reason);
++                slot.preselect_gate_logged = true;
++            }
++        }
+         auto task_loras = get_task_lora(task);
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+@@ -3856,6 +3910,11 @@
+             }
+         }
+ 
++        // B5 M3a M3c: safe default for any eval below (TTS/realtime slots run their own
++        // decode steps inside update_slots): the full output layer unless the batch below
++        // proves the sampler configuration compatible (see preselect_incompatible_reason).
++        llama_set_preselect_allowed(ctx_tgt, false);
++
+         try {
+             scoped_timer t(t_pre_decode, n_pre_decode);
+             pre_decode();
+@@ -3904,6 +3963,26 @@
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+         }
+ 
++        // B5 M3a M3c: set the context gate for this batch: the preselect path is allowed only
++        // if every slot contributing tokens to the batch has a provably compatible sampler
++        // configuration (LLAMA_PRESELECT_FORCE=1 disables the gate for benchmarking).
++        {
++            bool allowed = true;
++            if (getenv("LLAMA_PRESELECT_FORCE") == nullptr) {
++                for (int32_t i = 0; i < batch.size(); i++) {
++                    const int id = batch.tokens[i].id_slot;
++                    if (id < 0 || id >= (int) slots.size()) continue;
++                    auto & slot = slots[id];
++                    if (!slot.is_processing() || !slot.task) continue;
++                    if (preselect_incompatible_reason(slot.task->params.sampling) != nullptr) {
++                        allowed = false;
++                        break;
++                    }
++                }
++            }
++            llama_set_preselect_allowed(ctx_tgt, allowed);
++        }
++
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
