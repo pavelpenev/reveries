@@ -792,3 +792,931 @@ same transpose-blocking problem plus expert-cache interaction.
   FITQ-4 task spot-checks, M3e upstream (author contact required), expert-heat full
   evaluation under constrained expert-ram (optional), B9 store-side rounding (deferred
   by plan to a later window).
+
+## COMMITTED AND PUSHED (2026-12-30, captain-authorized)
+- Branch `preselect-m3a` created from origin/9060xt-guides (engine identical to main
+  @ 0896688; guides branch adds only 9060xt/ docs). Pushed to origin
+  (git@github.com:pavelpenev/reveries.git, captain's fork) — new remote branch.
+- Branch content under 9060xt/preselect-m3a/: preselect-m3a.patch (17 files, 1333 lines,
+  clean of delta-net content and .orig junk; verified to reproduce the dev tree exactly
+  when applied after delta-net.patch, and to apply cleanly to the plain engine),
+  REPORT.md (full results report), LOG.md (raw session log), B5-M3-INTEGRATION.md
+  (design doc revs 1-14).
+- Patch construction: diff(dev base + delta-net.patch, dev src) so delta-net content
+  cancels; .orig B6 debugging junk excluded; a/ b/ normalized paths; forward-apply
+  verified on both engine+delta-net and plain engine (exit 0, 17/17 files).
+- NOT included (by design): binary sidecars (400 MB each, regenerable via
+  tools/preselect-bench/), the standalone bench tools (remain in ~/opt/nemochonk/tools),
+  FITQ model files. Offered to add tools to the branch if the captain wants.
+
+=== CAPTAIN-REVIEW MEASUREMENT CHUNK (2026-12-30): TASK A (2-bit Mac copy) + TASK B (continuing chat) ===
+
+--- TASK A: 2-bit copy with Mac rounding (CPU only) ---
+- Mac rounding implemented EXACTLY from 9060xt/mac-output-head-shortlist.txt part 2
+  (m5_shortlist_worker): levels -3,-1,1,3; inv = 1/(0.996*sqrt(ww/3072)); borders -1,0,1;
+  scale = ww/wq (unbiased along the row); err = scale^2*qq - ww (total SSE); turn = copy_builder
+  rev2 turn_row (verified identical to the Mac's m5_shortlist_turn).
+- Error comparison on 3000 sampled rows after the turn CONFIRMS the captain's table:
+  Mac 2-bit 0.00614 (captain 0.00613); PC-style 2-bit 3 levels {-s,0,+s}, s=amax/1.5: 0.01165
+  (captain 0.01163 — the PC's scheme was this one); 4-bit PC step=amax/7: 0.00257 (captain 0.00256).
+  (A 4-level nearest variant with s=amax/1.5 gives 0.01231.)
+- Sidecar (copy_builder_2bit_mac.cpp -> gpu-window/b5a-2bit-mac/): codes2.bin 201,326,592 B
+  (201 MB, half of the 4-bit 403 MB; row-major packing, 2 bits/value, documented in source.txt),
+  scales2.bin, sigma2.bin (per-value RMS = sqrt(err/3072), same semantics as the 4-bit sigma;
+  the Mac's dev = sqrt(err) = sigma*sqrt(3072)).
+  BUG FIXED during the chunk: scale was written as the low 4 bytes of a double -> garbage
+  scales (validator produced garbage lists); fixed by casting to float before fwrite; verified
+  row0 scale 0.004814 matches an independent python recomputation.
+- List-length test (rough_candidates_2bit.cpp, 512 hidden vectors, 24 threads):
+  rule E (engine rule, L=rough.max-3): margin 5: misses 0/512, mean 128.4 p50 2 p99 2020 max
+  6465, OVER 4096: 1/512; margin 7: misses 0/512, mean 493.4 p50 6 p99 6865 max 24931,
+  OVER 4096: 20/512 (3.9%).
+  rule V (L=exact.max-3): margin 5: misses 0/512, mean 169.4, over 4096: 6/512; margin 7:
+  misses 0/512, mean 686.2 p99 13480 max 47333, over 4096: 20/512.
+  (4-bit reference, same validator: E m5 mean 13.1 p99 240 max 1059; E m7 mean 24.8 p99 545
+  max 2002, 0 over 4096.)
+- VERDICT: Mac-rounding 2-bit keeps 0 misses at margins 5 AND 7 (both rules), BUT does NOT keep
+  lists under 4096 at margin 7: 20/512 vectors (3.9%) overflow (rule E mean 493, p99 6865,
+  max 24931; rule V margin 7: 20/512, max 47333). At margin 5 only 1/512 (rule E) overflow.
+  This confirms the captain's review: the 2-bit copy is NOT viable as a drop-in without the
+  overflow fallback (review point 3) first. (The Mac's own data: 33/9033 over 4096 at margin 7
+  — same qualitative conclusion; our 3.9% is higher, likely because our sigma is the per-value
+  RMS while the Mac kernel's rule (part 5, not read) may scale dev differently.)
+- Files: tools/preselect-bench/{copy_builder_2bit_mac.cpp, rough_candidates_2bit.cpp} (+bins),
+  gpu-window/b5a-2bit-mac/ (sidecar + source.txt + validation_512.txt).
+
+--- TASK B: continuing-chat short-turn re-read (GPU) ---
+- One server (dev build, base model, io-engine reveries,ram-max=auto,tune=off as b8-shortturns.sh,
+  port 8240), one slot, 5 turns via /v1/chat/completions with FULL message history each turn
+  (old answers kept in context; generated text is in reasoning_content on this fork).
+  temp=0. Per-turn (server log print_timing cross-checked, matches response timings):
+  turn 1: prompt_n=45  TTFT=603ms  wall=7.19s (max_tokens=256)
+  turn 2: prompt_n=267 TTFT=974ms  wall=14.12s (max_tokens=512)
+  turn 3: prompt_n=521 TTFT=1221ms wall=7.79s  (max_tokens=256)
+  turn 4: prompt_n=269 TTFT=980ms  wall=14.13s (max_tokens=512)
+  turn 5: prompt_n=521 TTFT=1210ms wall=7.81s  (max_tokens=256)
+  (usage.prompt_tokens = full history: 45/308/825/1090/1607 — the re-read is NOT the full history.)
+- Mechanism: the slot cache holds the prompt tokens but NOT the generated answer, so each turn
+  re-reads exactly the previous answer + the new user message (~270-520 tokens), regardless of
+  conversation length (turn 5 re-reads 521 with a 1607-token history).
+- CONCLUSION: NO ~3 s/turn re-read cost in normal continuing chats. Re-read is ~0.3-0.5k tokens
+  (TTFT ~1-1.2 s), NOT thousands. The B8 pattern's 4,040-5,108-token re-read was an artifact of
+  DIVERGING requests sharing a 60k prefix (engine reverted to an older saved state).
+- FOLLOW-UP (important for the B8 lever): continuing-chat prompt evals are 267-521 tokens, i.e.
+  BELOW the 2048 prefetch_prompt_min default — so in continuing chats the two-layer stream is
+  OFF at the default, and variants BELOW 2048 (e.g. 256) would actually toggle it. The B8 sweep
+  could not see this because all its batches were >= 2048. Re-sweep the lever on continuing
+  chats with sub-2048 variants.
+- Files: gpu-window/b8chat/ (chat_driver.py, chat_turns.txt, conversation.json, server.log).
+
+=== TASK-TEST GENERATION (captain review order item 1) ===
+- Build: docker image reveries:main-0896688 (same as B3s/B4) for ALL 6 configs — no engine
+  changes, no commits. Configs: base-plain, fitq5-plain, fitq4-plain (fixed-weights via
+  /fitq mount), base-mtp, fitq5-mtp, fitq4-mtp (--model-draft mtp-...gguf --spec-type draft-mtp
+  --spec-draft-n-max 3 --spec-draft-n-ubatch 512, io-engine adds draft-copy=off per B4).
+- 6 prompts x 6 configs, temp=0, n_predict=192, identical prompts. Raw responses in
+  gpu-window/task-tests/raw/ (36 JSON + per-config server logs).
+- ANOMALY FOUND+FIXED: raw code blocks in the prompt make the model emit an end token
+  immediately (1 token, empty content, 0 ms eval) — bisected: instruction-only OK, code-only
+  stops, fenced ```c block or chat endpoint generates fine. Prompts rewritten: p1/p2 use fenced
+  ```c blocks, p5 gets an "Answer:" suffix, p6 uses "Paragraph: ... Summarize ... Answer:"
+  (p6 v2 form). Also fixed a bash bug in the runner (local DRAFT shadowed the draft filename ->
+  --model-draft /models/mtp truncated; mtp configs re-run, draft now loads).
+- Results: ALL 6 configs produce IDENTICAL answers at temp=0 on all 6 prompts (exact-match Y
+  everywhere); key facts present: p3 "1945" Y, p4 "Au" Y in all configs; p5 "$4" (correct
+  change) all configs; p6 clean two-sentence summary all configs.
+- Speeds (p1 / mean over prompts): plain ~41.9/40.2 decode t/s, prefill ~84/80 t/s (short
+  prompts); MTP configs decode p1 50.0-50.1 t/s (+20% vs plain), mean 42.8 t/s; MTP acceptance
+  ~73% (base-mtp 73.1%, fitq5-mtp 73.3%, fitq4-mtp 73.1%). FITQ plain ~= base plain on these
+  short prompts (no FITQ speed difference visible at 192-token scale).
+- Files: gpu-window/task-tests/{ALL.md, <config>.md x6, raw/ (36 JSON + logs + progress.txt),
+  run_task_tests.sh, run_task_tests_mtp.sh, build_reports.py}.
+
+## STOP after chunk A (captain order, 2026-12-30 ~13:15)
+- Executor m3a-41 interrupted mid-chunk-B; sweep2.sh + wrapper killed; all llama-server
+  processes killed (pkill -x); 0 servers, 0 docker containers remain. Preselection engine
+  fixes and block-kernel chunk NOT started (per captain's stop).
+- Chunk A (task tests round 2) COMPLETE: 438 raw responses (432 = 6 configs x 9 prompts x
+  8 seeds + 6 speed runs) in task-tests/round2/raw/, analysis in task-tests/round2/ALL.md,
+  method in README.md. Build: docker reveries:main-0896688 for all configs; temp 0.8,
+  min_p 0.05, top_p 1.0, seeds 1-8 via API.
+- Chunk B (lever re-run) PARTIAL — stopped at variant ~1024 (variants 0 and 256 complete);
+  partial data in gpu-window/b8levers-round2/ (results.txt, server-*.log). Incomplete sweep;
+  treat as partial only.
+- Chunk A headline: speed (512 tok, same image): base 42.8 / fitq5 54.8 (+28%) / fitq4 60.6
+  (+42%) / base-mtp 43.6 / fitq5-mtp 55.7 / fitq4-mtp 61.9 t/s. Divergence vs base at same
+  seed: fitq5 50-100%, fitq4 38-88% depending on prompt — wording differs substantially at
+  temp 0.8 — but objective task-success signals comparable: bug-identified p1 4/4 vs 4/5 vs
+  3/3, p2 8/8 vs 7/8 vs 7/8, p7 8/8 all configs; key-fact p3 5/5 all, p4 6/7 vs 5/6 vs 6/6,
+  p8 2/3 vs 3/4 vs 2/3. MTP configs show IDENTICAL divergence patterns to plain counterparts
+  (draft proposes, target disposes). Empty-answer rates up to 5/8 at temp 0.8 (all configs).
+
+## Captain review fixes (engine chunk, 2026-12-30 ~14:00) — dev tree, build exit 0
+
+### FIX 1 — check-mode completeness metric (review point 1) — DONE
+- common/common.cpp ~2495-2545 (cb_eval preselect-check lambda): per token now computes
+  maxfull over the full logits and counts rows with full >= maxfull - 3.0 (L_OFF, the op
+  guarantee distance) that are -inf in the part logits = required rows missing from the
+  candidate list. Log line extended: 'preselect-check: tokens=N mismatches=M maxdiff=X
+  (compared C rescored positions) missing=K (completeness totals: positions=P
+  required_rows=R missing_rows=M)'. Running totals kept in static accumulators.
+- Verification (base model + b5a sidecar + LLAMA_PRESELECT_CHECK=1, replay=off, temp 0,
+  8 different-domain prompts x 80-128 tokens): 781 positions evaluated, 1901 required rows,
+  **0 missing rows**, 0 mismatches, maxdiff=0 (bit-exact), 0 overflow warnings. Coherent
+  generations throughout (1815, CO2, Canberra, 60 km/h, bug identified in the Python
+  snippet, Hubble constant, exercise summary).
+
+### FIX 2 — margin 7 default (review point 2) — DONE
+- ggml/src/ggml-cuda/internal-ops.cu:1138 NEMOCHONK_PRESELECT_MARGIN 5.0f -> 7.0f;
+  ggml/src/ggml-cpu/ops.cpp:12539 thr_scale 5.0f -> 7.0f (hardcoded, not a shared define —
+  changed in sync with comments). No other margin constants exist in llama-graph.cpp /
+  models/nemochonk.cpp / common.cpp. L_OFF stays 3.0 (guarantee distance, unchanged).
+- Verification: same completeness run at margin 7 — 0 overflow warnings over 781+ positions
+  (CAP 4096); reference 512-vector stats at margin 7 (gpu-window/b5a/rough_candidates_512.txt,
+  rule E): mean 24.8 p50 1 p99 545 max 2002, 0/512 over 4096, 0 misses. Build exit 0.
+
+### FIX 4 — sampler-order-aware gate (review point 4) — DONE
+- tools/server/server-context.cpp preselect_incompatible_reason (~1108-1185) rewritten:
+  walks the request's sampler chain (per-request "samplers" field replaces the chain;
+  common/sampling.cpp applies entries in order) tracking has_temp / temp_before_min_p /
+  min_p_bound / top_k1. New rules: reasoning budget blocks (same activation condition as
+  common_sampler_init, sampling.cpp:332); adaptive_p/infill chain entries blocked outright;
+  typical_p < 1 blocked BEFORE the greedy early return (typical band can exclude the argmax
+  row — order-dependent hole the old gate had); greedy early return now requires a TEMPERATURE
+  entry in the chain (temp is applied only by that entry) or top_k==1 in the chain; temp>0
+  requires min_p bound (MIN_P entry with min_p>0), blocks temperature-before-min_p order,
+  min_p < 0.049787, min_keep>0, top_p<1. LLAMA_PRESELECT_FORCE=1 escape hatch unchanged.
+- Curl matrix (server with PRESELECT=1+DIR=b5a+CHECK=1, per-request samplers chains):
+  (a) [temperature,min_p] temp 0.8 min_p 0.05 top_p 1.0 -> BLOCKED "sampler order
+  (temperature before min_p)"; (b) [min_p,temperature] same values -> ALLOWED, check lines
+  mismatches=0 maxdiff=0 missing=0; (c) [top_k,temperature] no min_p temp 0.8 -> BLOCKED
+  "min_p (disabled or absent, full distribution)"; (d) default chain temp 0.8 (top_p 0.95)
+  -> BLOCKED "top_p"; (e) temp 0 default chain -> ALLOWED. All allowed requests bit-exact
+  in check mode.
+
+### FIX 3 — overflow marking + full-layer word recompute (review point 3) — BLOCKED, not implemented
+- In-graph marking itself is feasible (ggml_step/cast/fill/concat all exist on HIP+CPU), but
+  the host-side recompute the review requires is STRUCTURALLY BLOCKED in this engine:
+  1. The KV cache is a ring buffer: llama_kv_cache::find_slot (src/llama-kv-cache.cpp:1321)
+     allocates fresh cells from a ring head on every decode — re-running llama_context::decode
+     with the same batch allocates DUPLICATE cells (token appears twice in the sequence);
+     there is no position-addressed overwrite.
+  2. No position/sequence-granular KV rollback API exists (no kv_cache_seq_rm / pos removal
+     in include/llama.h or src/llama-ext.h); the server's checkpoint/seq_rm machinery
+     (ctx_tgt_seq_rm_type, speculative rollback in post_decode) is sequence-granular and
+     driven by the speculative path only.
+  3. Server sampling happens in post_decode (tools/server/server-context.cpp:5164) per slot
+     with a separate speculative path; a mid-post_decode re-eval with the same batch view is
+     not a supported pattern (batch.view is rendered/consumed by llama_process).
+- Shipping the in-graph NaN/sentinel marking WITHOUT the recompute would be harmful (NaN in
+  row 0's sampled logit -> garbage token; detection-only does not restore correctness of the
+  overflow word since the truncated candidate list already lost rows). Stopped per chunk
+  instructions. Possible follow-up designs: (i) position-granular KV rollback + re-decode
+  with preselect off; (ii) a scratch context re-processing the slot prefix on the rare
+  overflow word; (iii) capture the last hidden state in-graph to a persistent buffer and
+  run a small output-layer-only graph for the recompute.
+
+### Inertness (no env vars) — verified
+- Server without LLAMA_PRESELECT: normal operation, coherent generation (32 tok @ 37.7 t/s
+  full layer), no preselect-check lines, no graph change (model.preselect_codes == nullptr
+  without LLAMA_PRESELECT so llama_set_preselect_allowed is inert).
+- NOTE (pre-existing M3c behavior, unchanged by this chunk): the gate log line at
+  launch_slot_with_task (server-context.cpp:2278) prints 'preselect: request uses full
+  layer (reason: ...)' for incompatible requests even when LLAMA_PRESELECT is unset — the
+  log condition does not check LLAMA_PRESELECT. Follow-up (1 line): add
+  getenv("LLAMA_PRESELECT") != nullptr to that condition if strict inertness is wanted.
+
+## Review point 6 — load-time sidecar build (engine chunk, 2026-12-31)
+
+### What changed (src/llama-model.cpp)
+- load_tensors_preselect (~2637): gate now keys on LLAMA_PRESELECT=1 only; do_build =
+  (LLAMA_PRESELECT_DIR unset/empty) OR (LLAMA_PRESELECT_BUILD=1). DIR path unchanged when
+  LLAMA_PRESELECT_DIR is set (manifest check + file loads intact).
+- New static helpers before the loader (~2594-2636): preselect_m5_sign / preselect_turn_row /
+  preselect_fp16_to_float — exact port of tools/preselect-bench/copy_builder.cpp (rev2).
+- Build branch (~2666-2740): Q8_0-only (else clear runtime_error naming the found type and
+  pointing to LLAMA_PRESELECT_DIR); pulls the 856 MB weight via ggml_backend_tensor_get,
+  runs the rev2 quantize per row (scale=amax/7, codes [-7,7], nibble=code+8 low=even col,
+  per-row sigma), fills codes/scales/sigma host buffers; env-gated debug hook
+  LLAMA_PRESELECT_DUMP_DIR writes the three files for byte-identity checks (kept in tree,
+  inert by default, like LLAMA_DUMP_ACT).
+- Log: build path logs 'preselect: built sidecar copy at load from output.weight in X s
+  (self-verifying: built from the loaded weight)' (LLAMA_LOG_INFO, -lv 4); DIR path keeps
+  the original 'loaded sidecar copy ... from <dir>' line.
+
+### Verification (all on the dev build, reveries-dev.sh build exit 0)
+- BYTE-IDENTITY: build-path run with LLAMA_PRESELECT_DUMP_DIR dumped codes4.bin/scales4.bin/
+  sigma4.bin; cmp + md5 vs gpu-window/b5a/ — ALL THREE BYTE-IDENTICAL (md5 8a2e5895... /
+  3244700d... / 0c1d1a55...). Confirms the engine output buffer holds raw GGUF Q8_0 bytes
+  (scale-first 34B blocks, no repack) and the port is bit-exact vs the verified tool.
+- Build time: 6.8-6.9 s single-threaded (24-core machine, -O2) — far under the 30-90 s
+  estimate; no OpenMP/std::thread parallelization needed.
+- Build-path smoke (LLAMA_PRESELECT=1, NO DIR, CHECK=1, replay=off, temp 0, 64 tokens):
+  build line present, 64/64 check lines mismatches=0 maxdiff=0 missing=0, 0 overflow,
+  coherent text; VRAM 17,034,293,248 B vs DIR-path 17,034,309,632 B (diff 16 KB = noise) —
+  same +~405 MB sidecar footprint.
+- DIR regression (DIR=b5a): original 'loaded sidecar copy ... from b5a' line, 64/64 check
+  lines bit-exact, coherent ('Canberra').
+- Error path (fixed-weights=fixed-5bit.gguf + LLAMA_PRESELECT=1 without DIR): clean load
+  failure, exit 1, message 'preselect: load-time build ... requires a Q8_0 output.weight,
+  found fq5 - provide LLAMA_PRESELECT_DIR=<dir> with a file sidecar for FITQ/folded outputs'
+  — no crash.
+- Inertness (no env vars): normal load + generation (32 tok @ 38.5 t/s), zero preselect
+  log lines.
+
+### Follow-up (documented, not in this chunk)
+- FITQ/folded outputs (fq4/fq5 with prism.hadamard fold) keep the file-based sidecar path;
+  a load-time build for them needs the fold-aware dequant domain (build turn(dequant(W_f))
+  and feed the op the hadamard-transformed input v, as in the Phase B wiring).
+- 2-bit copy still deferred until an overflow strategy exists (FIX 3 KV-ring-buffer
+  blocker stands).
+
+## Branch hygiene — review point 7 split (2026-12-31, read-only chunk)
+
+Split the dev-tree diff (reconstruction base /tmp/prework = bench/work/dev/base +
+delta-net.patch, verified by reverse dry-run) into two patches in
+gpu-window/patches/:
+- preselect-m3a-v2-feature.patch (61,129 B, sha256
+  1814ae0e509e1060d2c16c8e8e73fd0064d1575f307bd5d434728a3ae5946440) — 14 file sections:
+  the nemochonk_preselect op (HIP+CPU), load_tensors_preselect incl. manifest + load-time
+  build path, build_output_preselect, graph wiring, M3c gate + plumbing, check mode incl.
+  completeness metric, margin 7, workspace management.
+- dev-measurements.patch (18,317 B, sha256
+  60c4a8c51a8f6b481164b29bc857c180229216288402e1ad10a4988589900565) — 6 file sections:
+  LLAMA_ZERO_COUNT + LLAMA_DUMP_ACT + LLAMA_DUMP_HEAD blocks (common.cpp), prefetch-prompt-min
+  (io-engine.cpp/h), LLAMA_NODE_TIMING hunk (llama-context.cpp), LLAMA_MOE_STATS
+  (llama-moe-cache.cpp), LLAMA_PRESELECT_DUMP_DIR hook hunk (llama-model.cpp).
+- SPLIT-NOTES.md in the same dir: full classification table + judgment calls.
+
+Verification:
+1. Feature patch alone on fresh base: patch -p1 exit 0, no failed hunks; the changed C++
+   files pass -fsyntax-only with the exact compile_commands.json commands (source root
+   swapped). .cu changes are verbatim from the dev tree (build exit 0).
+2. Combined (feature then measurement on fresh base): both exit 0; diff -rq vs the dev tree
+   shows ONLY the pre-existing gated-delta-net-mma.cu.orig junk — split is complete and
+   lossless.
+3. Measurement patch alone on fresh base: exit 1 with exactly 2 failed hunks — the
+   common.cpp ZC/DACT/DHEAD blocks hunk and the llama-model.cpp dump-hook hunk. STRUCTURAL
+   FINDING: both are embedded in/adjacent to feature-added code (the check-mode block and
+   load_tensors_preselect exist only after the feature patch), so they can only apply on
+   top of it. All other measurement hunks apply cleanly to the base alone. Recommendation
+   in SPLIT-NOTES.md: relocate the two embedded hunks to base-existing context if
+   standalone applicability is required (dev-tree change, not done in this read-only chunk).
+Dev tree untouched (read-only chunk); no commits/pushes.
+
+## CHUNK A — B8 lever sweep round 2 RESUME (2026-12-31)
+- Resumed sweep (sweep3.sh, same methodology as sweep2.sh: dev native build, base model,
+  --io-engine reveries,ram-max=auto,tune=off,prefetch-prompt-min=V, -c 65536, 2 continuing
+  chats x 5 turns, temp 0, turns 256/512 tokens). Variants 1024 (clean re-run; earlier
+  data partial), 2048 (default), 4096. Earlier partial-run data: 0/256/512 complete,
+  1024 partial — all marked in results.txt with a RESUME marker.
+- OPTION SEMANTICS (verified in code): llama-moe-cache.cpp:4711 — the two-layer whole-layer
+  prefetch stream switches on when prefetch_prompt_min <= n_tokens (and min > 0); min=0
+  disables it. io-engine.cpp:573 gates it on two_layers && !one_tensor.
+- RESULTS (TTFT_ms by re-read prompt_n; prompt_n identical across all variants):
+  turn1 pn~45: all variants 561-664ms (no difference). turn3 pn~87-129: 587-880ms (noise).
+  turn2/4 pn=265: variant 0: 894-933; variant 256: 1691-1838 SLOW; 512: 949-982;
+  1024: 961-1020; 2048: 982-1021; 4096: 949-1004.
+  turn5 pn=525: variant 0: 1142-1204; 256: 1738-1753 SLOW; 512: 1740-1745 SLOW;
+  1024: 1227-1295; 2048: 1187-1297; 4096: 1188-1254.
+- VERDICT: NO sub-2048 variant beats the 2048 default. Lowering the threshold into the
+  continuing-chat batch range (256/512) switches ON the two-layer prefetch stream and
+  roughly DOUBLES TTFT on the affected turns. min>=1024 never triggers it (max pn=525)
+  and matches the default within noise. The effective batch (prompt_n) is identical
+  across variants — the option changes the stream MODE, not the batch size.
+- Full table + sources marked in gpu-window/b8levers-round2/results.txt.
+
+## CHUNK B — block kernel on the UNMODIFIED engine (2026-12-31)
+- block-kernel.diff FOUND: /home/pav/opt/nemochonk/tools/block-kernel.diff (also in git at
+  9060xt/delta-net/block-kernel.diff on ac9743d). It patches ggml/src/ggml-cuda/gated-delta-net-mma.cu
+  (a BASE file — delta-net.patch does not touch it): enables WMMA on RDNA3|RDNA4, allows
+  H_k=24/H=24, and adds an RDNA4 branch in select_gdn_mma_path -> init<T,16,64> -> gdn_path::slice64.
+  On the unmodified base, RDNA4 (gfx1200) falls through to the AR path (no RDNA4 branch).
+- Trees (scratch, /tmp — dev tree untouched):
+  tree1 = /tmp/bk-tree1 + /tmp/bk-build1 (base + delta-net.patch = /tmp/prework copy);
+  tree2 = /tmp/bk-tree2 + /tmp/bk-build2 (base + block-kernel.diff, applied cleanly, dry-run + apply exit 0);
+  tree2b = /tmp/bk-tree2b + /tmp/bk-build2b (base, NO diff — isolates the block kernel effect).
+  All configured like reveries-dev.sh setup but LLAMA_BUILD_TESTS=ON (test-backend-ops needed);
+  builds exit 0. hc=24/hs=128 cases were added to make_test_cases_perf in all three scratch
+  trees (the base registry has no hc=24 case) for a Nano-head-count bench.
+- Correctness (all exit 0): test-backend-ops test -b ROCm0 -o GATED_DELTA_NET on trees 1, 2, 2b
+  (GPU vs CPU, 100/100 on tree 2 incl. the new hc=24 cases); gdn-check bit comparisons:
+  tree1 130/130 identical, tree2 (adapted: no n_step API on the unmodified engine, S_k==S_v
+  required so the native-vs-padded section is dropped, replay comparisons at S_k=S_v=128)
+  120/120 identical, tree2b 120/120 identical. The block kernel produces CORRECT output on
+  the unmodified engine.
+- Bench (3 rounds, medians; gpu-window/blockkernel/):
+  * Isolated block-kernel effect (tree2 vs tree2b, same engine): hc=16 GDN ops with
+    n_tokens>=64 are 6-46% FASTER with the diff (up to +46% at 32768 tokens v_repeat=3,
+    +40% at 16384, +35% at 8192, +27% at 2048, +15% at 512); decode shapes (1-5 tokens)
+    within 2% (no difference). 22/43 common cases improve >2%.
+  * hc=24 (Nano head count, hs=128 = the only shape the unmodified engine can do there):
+    the block-kernel path is 3-15% SLOWER than AR on n_tokens>=64 (worst -15.4% at 1024
+    tokens); decode shapes within 5% (noise). Tree1 (delta-net engine) is 0.5-14% faster
+    than tree2 at hc=24/hs=128 — but note tree1's native Nano shape is S_v=64 (half the
+    state), which the unmodified engine cannot represent (S_k must equal S_v).
+  * tree1 vs tree2 on the 43 common registered cases: hc=16 long shapes favor tree2 by
+    12-85%; all other head counts and all decode shapes ~0%.
+- VERDICT: the right test IS possible (diff applies, builds, correct). The block kernel on
+  RDNA4 gives a large speedup (up to +46%) for H_k=16 GDN ops on LONG sequences, but for
+  Nano's H_k=24 it does not help (3-15% slower on prefill lengths, neutral on decode), and
+  on decode shapes (1-5 tokens) no tree shows any difference — small shapes are
+  latency-bound, not bandwidth-bound. The captain's "+3-4% at best" holds only as an
+  upper bound for decode; prefill-length reading sees much larger effects for H_k=16.
+- Files: gpu-window/blockkernel/ (bench-*.txt, test-tree*.log, gdn-check-tree*.log,
+  summary.txt, bench scripts). Scratch trees/builds in /tmp/bk-*.
+
+## Lever sweep COMPLETED + block kernel on unmodified engine (2026-12-30, goal: optimize and test)
+- CHUNK A (b8levers-round2/results.txt): variants 1024 (clean re-run), 2048, 4096 completed;
+  0/256/512 were already done. Option semantics verified in code (llama-moe-cache.cpp:4711:
+  stream on when min<=n_tokens; min=0 disables) — the option changes STREAM MODE not batch
+  size; prompt_n identical across variants. min=256/512 roughly DOUBLES TTFT on affected
+  turns (908->1707 ms at pn=265; 1142->1753 ms at pn=525); min>=1024 never triggers.
+  VERDICT: no sub-2048 variant beats the 2048 default; smaller values actively hurt.
+  Lever closed with valid continuing-chat methodology.
+- CHUNK B (gpu-window/blockkernel/): block-kernel.diff found (tools/block-kernel.diff =
+  9060xt/delta-net/block-kernel.diff), applies cleanly to unmodified base. Three scratch
+  trees built exit 0 (tree1=delta-net patched, tree2=unmodified+block-kernel.diff,
+  tree2b=unmodified plain). Correctness: test-backend-ops GATED_DELTA_NET 100/100 all trees
+  (incl. new hc=24 cases); gdn-check bit-identical (130/130, 120/120, 120/120).
+  Bench (3-round medians): isolated block-kernel effect (tree2 vs tree2b) +6..+46% faster
+  for hc=16 at n_tokens>=64 (up to +46% at 32768 tok), decode shapes within 2%;
+  at hc=24 (Nano head count, 128x128 shape) block kernel 3-15% SLOWER than AR on
+  n_tokens>=64, decode within 5% noise. tree1 vs tree2: hc=16 long shapes favor tree2 by
+  12-85%, everything else ~0%. Caveat: Nano's native S_k=128/S_v=64 is NOT representable on
+  the unmodified engine (requires S_k==S_v), so hc=24 benches use 128x128.
+  VERDICT: block kernel is real and fast for hc=16 long-prefill shapes on the unmodified
+  engine (confirms the captain's hypothesis that delta-net.patch's S_v=64 disqualifies it),
+  but at Nano's head count it is slower, and Nano's real shape cannot run there at all.
+  No usable win for Nano; delta-net.patch remains the right choice. Negative-result #2 closed.
+- PENDING captain decision: re-push updated branch (dev tree now has fixes 1/2/4 + margin 7
+  + load-time build; clean patches ready: gpu-window/patches/preselect-m3a-v2-feature.patch
+  sha 1814ae0e... and dev-measurements.patch sha 60c4a8c5...).
+
+## CHUNK A — completeness evidence at Mac-comparable scale (2026-12-31)
+- Setup: dev native build, base model, LLAMA_PRESELECT=1 + DIR=b5a + CHECK=1, replay=off,
+  temp 0, margin 7 (default, unchanged). Server log redirected to
+  gpu-window/completeness-10texts/server.log; driver /tmp/driver-10texts.py + top-up.
+- 12 prompts across 10+ domains (prose-story, code-review, dialogue, tech-docs, poetry,
+  news, howto, math, dialogue-code, mixed, science, history), n_predict=1000 each,
+  stop overridden to a never-matching string.
+- Per-text (positions / required rows / missing): prose 1000/3140/0, code-review 1000/2224/0,
+  dialogue 757/1419/0 (early natural stop), tech-docs 1000/2929/0, poetry 599/1320/0,
+  news 453/1082/0, howto 1000/1869/0, math 1000/1813/0, dialogue-code 564/1088/0,
+  mixed 1000/2564/0, science 1000/2888/0, history 1000/3349/0.
+- TOTALS: positions=10,373 (target >=9,000 ✓), required_rows=25,685 (target >=10,000 ✓,
+  ~2.8x the captain's Mac scale of 9,033 rows), missing_rows=0 ✓.
+- Bit-exactness: sum of per-eval mismatches=0, max maxdiff=0.0 over all 10,373 evals;
+  0 overflow warnings; 0 gate 'full layer' lines (temp 0 allowed everywhere).
+- Files: gpu-window/completeness-10texts/ (server.log, driver.txt, summary.txt).
+
+=== CHUNK B: exact-layout zero-skip feasibility bench (captain review point 3 / GUIDE 5.4) ===
+Tool: tools/preselect-bench/zeroskip_exact_bench.cpp (hipcc -O2 -DRROW=1024). Outputs in
+gpu-window/z0-exact/ (source copy, 4 raw run logs, summary.txt, 2 extracted activation files).
+
+LAYOUT (captain's design, verbatim): values by column (int8) + ORIGINAL block-scale bits by
+block-column (fp16) - pure reordering, byte count identical to Q8_0 (overhead +0.0%), NO
+re-quantization. Host memcmp of dequantized copy vs original: 0 of 37.7M (dense) / 0 of 12.6M
+(shared) values differ - BIT-EXACT weights.
+
+MEASURED (64 iters, hipEvents, RX 9060 XT; engine-native full-gemv BW from Z0: 256/252 GB/s):
+- dense blk0 (K=12288, 40.1 MB), z=69.4%: arm(a) simple full kernel 272 us (147 GB/s),
+  engine-native ~157 us, arm(b3) k-split two-stage 37.1 us (397 GB/s eff) -> saves ~119 us
+  (76%) vs engine-native. At z=58.9%: b3 45.1 us -> saves ~111 us (71%).
+- shared blk3 (K=4096, 13.4 MB), z=83.7%: arm(a) 81.5 us, engine-native ~53 us, b3 18.8 us
+  -> saves ~34 us (65%). At typical z=55.0%: b3 27.0 us -> saves ~26 us (49%).
+- Correctness: all arms vs F64 maxrel 5.7e-5..2.7e-3 (float summation order; layout bit-exact).
+  gemv outputs NOT bit-identical to native kernel (different reduction order) - weights exact,
+  outputs float-noise-level different.
+
+NEGATIVE RESULTS (design constraints): single-stage atomicAdd reduce is 3-7x SLOWER than full
+(atomic serialization - must avoid); scattered 32-B sector reads give 43 GB/s (blocks must read
+columns cooperatively); splitting by block-column (partials nb*M) kills the shared shape at
+typical zero rates - split the nonzero-k LIST instead (partials M*S_SPLIT, S=32 best).
+
+EXTRAPOLATION [model, calibrated on the 4 measured points; Z0 per-layer zero rates; only 2 of
+32 matrices extracted]: dense ~0.49 ms/word + shared ~0.73 ms/word = ~1.2 ms/word (~4.7% at
+39 t/s) - at/above the top of the captain's 0.4-1.1 ms/word calc (dense arm reaches 397-414
+GB/s effective). Treat extrapolation as +/-50%.
+
+STORAGE OVERHEAD: ZERO. VERDICT: GO (conditional) for engine implementation on dense+shared
+Q8_0 down matrices - supersedes the Z0 NO-GO (which was about re-quantized transposes).
+Conditions: two-stage k-split reduce (no atomics), cooperative column reads, per-token
+nonzero-k index. FITQ matrices need equivalent treatment (follow-up).
+
+## Completeness at Mac scale + exact-layout zero-skip GO (2026-12-30, goal: optimize and test)
+- CHUNK A (gpu-window/completeness-10texts/): 12 prompts x 10+ domains, n_predict=1000,
+  dev build, DIR=b5a, CHECK=1, replay=off, temp 0, margin 7. TOTALS: 10,373 positions /
+  25,685 required rows / 0 missing / 0 mismatches / maxdiff 0.0 / 0 overflow.
+  Exceeds the Mac-comparable bar (9,033 rows / 10 texts). Review point 1 evidence complete.
+- CHUNK B (gpu-window/z0-exact/): the captain's exact layout (8-bit values + original block
+  scales stored by column, NO re-quantization) is BIT-EXACT with ZERO storage overhead
+  (host memcmp 0 diffs on 37.7M dense + 12.6M shared values). Measured vs engine-native
+  full gemv on real matrices/activations: dense blk0 saves 76% (69% zeros) and 71% (59%
+  zeros); shared blk3 saves 65% (84% zeros) and 49% (typical 55%). Design constraints
+  found: no atomicAdd reduce (3-7x slower); no scattered 32-B reads (43 GB/s) — blocks
+  must read columns cooperatively; split the nonzero-k list, not block-columns.
+  Extrapolated [model, +/-50%]: ~1.2 ms/word (~4.7% at 39 t/s) — at/above the captain's
+  0.4-1.1 calc. VERDICT: GO (conditional) — supersedes the Z0 NO-GO (which was about the
+  re-quantized transpose). Open: gemv output bit-exactness vs native (float order, maxrel
+  ~1e-4; weights bit-exact); sustained bandwidth inside a real graph unmeasured; only
+  helps the 8-bit setup (FITQ changes the same matrices).
+- Stacking note: zero-skip (down matrices) + preselect (output layer) are disjoint and
+  could stack on the 8-bit setup (~1.05 + ~1.2 ms/word model); neither stacks with FITQ.
+- PENDING captain: re-push of updated preselect-m3a branch (fixes + load-time build +
+  clean split patches ready); zero-skip engine implementation go/no-go (his review had it
+  low priority).
+
+=== Engine chunk: review point 6 completion - load-time copy build for FITQ (fq4/fq5) ===
+Change: src/llama-model.cpp load_tensors_preselect do_build branch (~2666-2760) now accepts
+FITQ output types (GGML_TYPE_FQ0P5..FQ6, the same range the graph wiring uses) in addition to
+Q8_0. FITQ path: pulls the raw weight bytes + the per-row scale tensor (w_scales.get(output),
+output.scale F32 [262144]) to host, dequantizes per 16-row band with the engine's own
+ggml_fitq_to_float (band-major tiles, exactly like tools/preselect-bench/fitq5_copy_builder.cpp
+and fitq4_copy_builder.cpp), then the shared turn+rev2-quantize lambda (preselect_turn_row,
+scale=amax/7, codes [-7,7], nibble=code+8, per-row sigma). The dequantized rows are the folded
+weight W_f; the sidecar is turn(W_f), matching the op input v = build_hadamard_input output
+(wiring unchanged: models/nemochonk.cpp:263-269 shares one transformed tensor between the op
+and build_output_preselect). Q8_0 path refactored into the same quantize_row lambda -
+byte-for-byte identical behavior (verified). Log line now states the source type; note
+LLAMA_LOG_INFO needs -lv 4 in this fork (INFO maps to TRACE verbosity; WARN shows at default).
+Error paths: unsupported type (e.g. q5_K via fixed-weights=q5) -> clear runtime_error naming
+the found type; FITQ without a per-row scale tensor -> clear runtime_error. DIR path untouched.
+
+Build: reveries-dev.sh build exit 0.
+BYTE-IDENTITY (LLAMA_PRESELECT_DUMP_DIR dumps vs file sidecars, cmp+md5):
+- fq5 (fixed-5bit.gguf, no DIR) vs gpu-window/b5a-fitq5: codes4 ab36292eabf2b6fe00e4ec1607bec597,
+  scales4 193412676976826e400b19b300181ffb, sigma4 3f13b06ba38f7031317c9c05e61a8e4e - ALL IDENTICAL
+- fq4 (fixed-4bit.gguf, no DIR) vs gpu-window/b5a-fitq4: codes4 db1b3bdeb7703f05240258dfb0d860e2,
+  scales4 f56c319c9eb5d799dc32b35dbe3bfd0f, sigma4 2a5285e0149454557183d8034299e594 - ALL IDENTICAL
+- Q8_0 regression (base, no DIR) vs gpu-window/b5a: 8a2e5895cc8463178c087bd44457a33b /
+  3244700d5ade02f8ad46869eadd03377 / 0c1d1a55b170414068d3e82907179e52 - ALL IDENTICAL (matches
+  the previous chunk's values exactly)
+BUILD TIMES (logged): Q8_0 7.0 s, fq5 8.9 s, fq4 8.6-8.8 s (single-threaded, no slowdown issue).
+SMOKES (temp 0, replay=off, CHECK=1, 2 prompts x 32 tokens):
+- fq5 no DIR: built (fq5) 8.9 s; 64/64 check lines mismatches=0 maxdiff=0 missing=0
+  (totals 64 positions / 238 required rows / 0 missing); coherent text
+- fq4 no DIR: built (fq4) 8.8 s; 64/64 check lines clean (totals 64 / 300 / 0); coherent text
+- DIR regressions: base+b5a loaded + 64/64 clean (64/281/0); fitq5+b5a-fitq5 loaded + 64/64
+  clean (64/238/0 - identical totals to the no-DIR build run, consistent with byte-identity)
+- error path: fixed-weights=q5 makes output.weight q5_K -> clean runtime_error naming q5_K,
+  model load fails cleanly (no crash)
+- inertness: no LLAMA_PRESELECT -> 0 preselect log lines, normal load
+
+=== Branch-hygiene refresh: split patches regenerated after the FITQ load-time build ===
+The dev tree gained the FITQ load-time copy build (review point 6 completion, all FEATURE,
+src/llama-model.cpp load_tensors_preselect do_build branch). Delta check: prework + OLD
+feature + OLD measurement vs current dev tree differs ONLY in src/llama-model.cpp -
+confirmed the only change since the last split.
+
+Refreshed patches (overwritten in gpu-window/patches/, same filenames):
+- preselect-m3a-v2-feature.patch: 63,919 B, sha256 2238e34719aaa8eeb4ee6771618ddbd082073a3d58e969b7b2b432d527c46dba
+  (was 61,129 B / 1814ae0e50...; llama-model.cpp loader hunk 259 -> 301 added lines: FITQ
+  dequant via ggml_fitq_to_float + per-row output.scale + shared quantize_row lambda +
+  source-type log line. DUMP_DIR hook stays in measurement.)
+- dev-measurements.patch: 18,255 B, sha256 9355b88ac778c8373b05afb0e4a8cb853fc665929a0a54ae31391286a6c37374
+  (was 18,317 B / 60c4a8c5...; only the llama-model.cpp dump-hook hunk re-contexted onto the
+  new feature-patched tree - old context inside the Q8_0 row loop no longer exists after the
+  quantize_row refactor. All other measurement hunks byte-identical.)
+
+Verification: /tmp/prework re-verified (reverse dry-run of delta-net.patch exit 0).
+1. Feature alone on fresh prework copy: patch exit 0, all 14 file sections, no failures.
+2. Measurement alone on fresh prework copy: exit 1 with EXACTLY the same 2 known
+   structurally-embedded hunks (common.cpp ZEROCOUNT/DUMP hunk #3 FAILED at 2255;
+   llama-model.cpp dump-hook hunk #1 FAILED at 2758) - unchanged structural finding.
+3. Combined (feature then measurement) on fresh prework copy: both exit 0; diff -rq vs dev
+   src shows ZERO content differences - only .orig junk artifacts (dev-side
+   gated-delta-net-mma.cu.orig; scratch-side patch-application backups common.cpp.orig /
+   llama-context.cpp.orig; ggml-cuda.cu.orig identical on both sides).
+4. -fsyntax-only (compile_commands.json commands, source root swapped to the feature-only
+   tree): all 7 changed .cpp files exit 0 (common/common.cpp, ggml/src/ggml-cpu/ops.cpp,
+   src/llama-context.cpp, src/llama-graph.cpp, src/llama-model.cpp, tools/server/
+   server-context.cpp, src/models/nemochonk.cpp via the llama-model.cpp command - src/models/
+   *.cpp have no compile_commands.json entries).
+
+SPLIT-NOTES.md appended with the refresh note. Repo working tree (/home/pav/opt/nemochonk/
+reveries) left completely untouched (git status clean) - the pushed branch's patch copy is
+now stale relative to the refreshed patches; captain decision pending on re-pushing.
+
+=== Design prep (no engine code): Z1-revised design addendum drafted ===
+Appended section "Z1-revised (2026-12-30, exact layout)" to tools/ZEROSKIP-DESIGN.md
+(append-only; existing 63 lines unaltered). Covers: exact column-major layout spec
+(values_col + original scale bits, +0.0% overhead, bit-exact), load-time build plan
+(LLAMA_ZEROSKIP=1, preselect-build pattern), kernel design from the z0-exact bench
+(k-split two-stage reduce, cooperative column reads, no atomicAdd, fixed launch sizes),
+graph wiring plan (nemochonk.cpp:209/:226 declarations, :325/:496 consumers, down gemm at
+llama-graph.cpp:2512; expert cache confirmed no interaction), verification plan
+(in-graph bandwidth test first, bit-exactness policy decision, A/B bench, dump replay),
+economics (~1.2 ms/word model +/-50%, stacks with preselect, NOT with FITQ), risks/open
+questions. Captain's "Low priority" note recorded.
+
+=== Measurement: zero-skip in-graph sustained-bandwidth test (Z1-revised step (a)) ===
+Scratch only: /tmp/zs-graph-src (dev tree copy + scratch internal op
+"ggml_internal_zeroskip_probe" in ggml-cuda/internal-ops.cu, port of bench arm b3),
+/tmp/zs-graph-build (cmake, reveries-dev.sh setup flags, ggml targets only, BUILD EXIT 0),
+driver zs_graph_driver.cpp. Outputs in gpu-window/z0-graph/ (summary.txt, run logs, sources).
+NO dev-tree changes.
+
+METHOD: real ggml graphs on the HIP backend, REAL down matrix (dense blk0 K=12288 M=3072,
+z=58.9%) in the exact column layout + REAL dumped activation; surrounding nodes = realistic
+layer nodes (ffn_up-shaped [3072,12288] gemm + [3072,3072] gemm + rms_norm + add, random
+data labeled) heavy enough to keep all timed graphs DEVICE-bound (v1 small surrounding
+nodes were host-paced at ~57-75 us per graph compute - that finding noted). Timing:
+hipEvents around 200 graph computes + host chrono (agree on device-bound graphs);
+in-graph node time by SUBTRACTION vs the device-bound surrounding-only baseline;
+standalone per-node from x4 graphs; single-node graphs host-paced (labeled).
+
+DENSE (3 runs, stable): zs node standalone-graph 51.3 us (363 GB/s), in-graph 71-72 us
+(259-261 GB/s); full gemv standalone-graph 139.9 us (287 GB/s), in-graph 132-137 us
+(293-305 GB/s); in-graph saving 60-65 us/matrix (vs 88.5 us standalone-graph, ~111 us
+raw-bench). zs op vs F64 exact: maxabs 4.6e-5 (exact gemv, float order only).
+SHARED (1 run, NOISY cache-contaminated - 13.4 MB weight cache-resident on repeated reads,
+426 GB/s full-node reading is above realistic HBM): treat as unreliable; dense is the
+trustworthy case.
+
+SIDE FINDING: the engine's mul_mat full-gemv path deviates from exact F64 gemv by up to
+~1-5% on real data, IDENTICALLY on CPU and GPU backends (convention verified correct) -
+consistent with the quantized matmul path quantizing the F32 input activation (exact zeros
+preserved, so zero-skip still applies). The zs op matches exact gemv to 4.6e-5. Consequence
+for design step (b): zs-vs-current-path differences will be dominated by the engine path's
+own ~1% input quantization, not the zero-skip layout; exact mechanism not pinned down.
+
+VERDICT: step (a) PASSES - the graph does NOT collapse the zs bandwidth (in-graph
+259-261 GB/s vs 150 GB/s kill threshold); the in-graph saving survives but shrinks to
+~half of standalone (60-65 us vs 88-111 us per dense matrix); the ~1.2 ms/word model needs
+re-calibration to roughly ~0.6-0.8 ms/word in-graph (shared numbers unreliable here).
+
+## Zero-skip in-graph bandwidth gate PASSED (2026-12-31, goal: optimize and test)
+- gpu-window/z0-graph/: scratch tree build exit 0; real HIP graphs with real dense down
+  matrix in exact column layout + real activation + realistic heavy surrounding nodes
+  (ffn_up-shaped gemm, post gemm, rms_norm, add); in-graph node time by subtraction vs
+  device-bound surrounding baseline; 200 graph computes, hipEvents + host chrono.
+- Dense blk0 (z=58.9%, 3 stable runs): zs node 51.3 us standalone-graph (363 GB/s) ->
+  71-72 us IN-GRAPH (259-261 GB/s); full gemv 139.9 us standalone (287 GB/s) -> 132-137 us
+  in-graph (293-305 GB/s). IN-GRAPH SAVING 60-65 us/matrix (vs 88.5 standalone-graph,
+  ~111 raw bench). zs op vs F64 exact: maxabs 4.6e-5. Shared run cache-contaminated
+  (labeled unreliable). Verdict: gate (a) PASSES (259-261 GB/s in-graph >> 150 kill
+  threshold); saving survives at roughly half of standalone -> re-calibrated model
+  ~0.6-0.8 ms/word IN-GRAPH (was ~1.2 standalone model), ~2.5-3% at 39 t/s on 8-bit.
+- SIDE FINDING: engine mul_mat full-gemv path deviates from exact gemv by ~1-5%
+  (identical CPU and GPU; leading hypothesis: input quantization in the quantized matmul
+  path). Implication for design step (b): zs-vs-current-path differences will be dominated
+  by the engine path's own ~1% deviation, not the zero-skip layout — the bit-exactness
+  policy question should be framed against the CURRENT path, not against exact F64.
+- Dev tree and repo working tree verified untouched; no commits/pushes.
+- STILL PENDING captain: re-push authorization (branch copy stale vs refreshed patches);
+  zero-skip implementation go/no-go (design + gate (a) now done; next gates are the
+  bit-exactness policy decision and implementation).
+
+=== TASK A: mul_mat precision mechanism PINNED DOWN (confirmed) ===
+Hypothesis CONFIRMED by code reading + one confirming test. For Q8_0 weight matmuls ggml
+quantizes the F32 input activation to 8-bit per 32-value block before the dot product:
+- CPU: ggml-cpu/ggml-cpu.c:1469 (vec_dot_type from src0 traits), :1525 (src1->type !=
+  vec_dot_type), :1563 (from_float conversion); traits ggml-cpu.c:277-283 (Q8_0:
+  from_float=quantize_row_q8_0, vec_dot_type=Q8_0, vec_dot=q8_0_q8_0).
+- GPU: ggml-cuda/mm.cu:626 (MMVQ selected for gemv shapes), mmvq.cu:1920-1930
+  (quantize_row_q8_1_cuda into scratch when the producer did not pre-quantize),
+  quantize.cu:158-195 (quantize_q8_1 kernel: per 32-block amax, d=amax/127 fp32,
+  q=roundf(x/d), d stored as fp16 half2), mmvq.cu:56 (vec_dot_q8_0_q8_1: d_w*d_x*sum q_w*q_x).
+- CPU quantizes input to Q8_0, GPU to Q8_1 (Q8_1 just adds an unused summs field) - same
+  per-block 8-bit input quantization with fp16 scales, which is why CPU and GPU give
+  identical results.
+Confirming test (/tmp/mulmat_confirm.cpp, source in gpu-window/z0-graph/): host gemv with
+the input quantized exactly like quantize_q8_1 on the REAL dense matrix + activation:
+mul_mat vs exact F64 gemv maxabs 9.3e-01 / maxrel 9.0; mul_mat vs Q8_1-quantized-input gemv
+maxabs 2.5e-05 / maxrel 2.1e-04 (float noise). CONFIRMED.
+Quantification: per-value input error <= amax/254 per 32-block (~0.2-0.8% relative for
+mid-to-high values, ~0.2-0.3% RMS); accumulated over K terms with partial cancellation gives
+the observed ~0.5-5% output deviations - consistent.
+VERDICT: expected engine behavior, not a bug. Implication recorded in
+gpu-window/z0-graph/mulmat-mechanism.md: our bit-exact claims are part-vs-full on the SAME
+path (valid); vs exact F64 both paths deviate ~1% (mul_mat via input quantization; the zs op
+is exact). Zero-skip switching changes outputs by the engine path's own ~1% input
+quantization, not by the layout; exact zeros are preserved by the input quantization so
+zero-skip remains valid. Design step (b) framing updated accordingly.
+
+## Draft-head gain discrepancy — factor isolation matrix (2026-12-30)
+Question: captain's native run +34% (38.98 -> 52.25 t/s) vs our B4 Docker +16-22% (43.96 -> 53.80). Hypothesis: mostly the BASELINE/build difference.
+Method: 8k ctx, temp 0, medians of 3 runs, 5 cells x {plain,draft} = 18 runs, one GPU job at a time. Payloads uniq2-8k-{a,b,c} (unique prose) + salad-8k-{a,b,c} (reconstructed repetitive). Builds: Docker reveries:main-0896688 + dev native.
+Results (medians): Cell1 Docker+unique+off plain 43.30 draft 54.05 (+24.8%); Cell2 Native+unique+off plain 38.98 draft 52.75 (+35.3%); Cell3 Native+unique+on draft 82.06 (+110.5%); Cell4 Native+salad+on plain 36.12 draft 62.97 (+74.3%); Cell5 Docker+salad+on plain 40.52 draft 65.33 (+61.2%).
+VERDICT: HYPOTHESIS CONFIRMED. Cell 2 reproduced the captain's numbers exactly (38.98 plain, 52.75 draft, +35.3% vs his +34%). Draft absolute speeds within 2-3% (native 52.25-52.75 vs Docker 53.80-54.05); native plain baseline is 10-11% slower (38.98 vs 43.30-43.96). Answer: same absolute draft speed; the gain % differs because the native plain baseline is slower. Secondary levers: draft-copy=on inflates to +110% (copied tokens counted); salad prompts inflate to +61-74% via verbatim regurgitation (100% acceptance runs 229/229, 227/227). Both captain and B4 used draft-copy=off, so that lever does not explain the gap.
+Outputs: gpu-window/draft-factors/ (results.txt raw per-run lines, summary.md cell+conclusion tables, per-config dirs with server.log + resp-*.json). Script /tmp/draft-factors-bench.sh (resumable via DONE markers).
+Anomalies: salad run=a early-stops at 27-35 tokens ("No files found"); native-unique-draft-on run=c outlier 57.49 (median 82.06 used).
+
+## Draft-head gain discrepancy RESOLVED (2026-12-31, goal: optimize and test)
+- gpu-window/draft-factors/ (18 runs, 5 cells x {plain,draft} x 3 prompts, medians):
+  cell 2 (native + unique prose + draft-copy=off) REPRODUCED the captain's card run exactly:
+  plain 38.98 -> draft 52.75 t/s = +35.3% (his: 38.98 -> 52.25, +34%).
+- Hypothesis CONFIRMED: same ABSOLUTE draft speed across builds (native 52.25-52.75 vs
+  Docker 53.80-54.05, within 2-3%); the gain % differs because the native PLAIN baseline is
+  10-11% slower (38.98 vs 43.30-43.96 Docker). Answer to the review question: build/baseline,
+  not draft methodology.
+- Inflation factors quantified (why honest methodology matters): draft-copy=on inflates the
+  gain to +110% (copied tokens counted as generated); salad/repetitive prompts inflate to
+  +61-74% via verbatim regurgitation (100% acceptance runs). B4's unique-prose +
+  draft-copy=off choices are the honest configuration.
+- Anomalies handled: one outlier run (median used), salad early-stops excluded and labeled.
+
+## Feature-patch-only full build + smoke verification (2026-12-31)
+Purpose: prove preselect-m3a-v2-feature.patch is self-sufficient for the re-push package (the split
+chunk had only verified apply-cleanliness + -fsyntax-only, never a full cmake build of the
+feature-only tree). All scratch: /tmp/feature-only (cp -r /tmp/prework + feature patch, exit 0,
+14 file sections) + /tmp/feature-only-build. Configure exit 0 (2.5 s, same flags as reveries-dev.sh
+setup); full build `cmake --build -j24 --target llama-server` EXIT 0 in ~3 min 54 s.
+Smokes (scratch llama-server, base model, temp 0, 32 tokens, replay=off): (a) no env vars ->
+zero preselect lines, coherent text (inert); (b) LLAMA_PRESELECT=1 no DIR + CHECK=1 -> build line
+"built sidecar copy at load from output.weight (q8_0) in 7.0 s (self-verifying...)" (needs -lv 4;
+LLAMA_LOG_INFO filtered at default verbosity 3 — matches prior chunk's note), 32/32 check lines
+mismatches=0 maxdiff=0 missing=0, totals positions=32 required_rows=83 missing_rows=0, coherent;
+(c) LLAMA_NODE_TIMING=1 + LLAMA_ZERO_COUNT=1 -> zero output; measurement env names have no
+functional getenv calls in the feature-only tree (only 2 comment mentions in common.cpp:2262-2263)
+and 0 strings in libllama.so; feature env names present. Measurement patch dry-run on the
+feature-only tree: exit 0, all hunks apply (the 2 structurally-embedded hunks find their
+feature-added target code); control dry-run on base /tmp/prework: exit 1 with EXACTLY the 2 known
+embedded hunks failing (common.cpp hunk #3, llama-model.cpp hunk #1) — no new failures.
+Cleanliness: repo git status --porcelain empty; dev src mtimes unchanged (5320-file snapshot
+diff identical); no leftover servers. Report: gpu-window/patches/feature-only-build-verification.md.
+
+## Feature-patch-only full build verification PASSED (2026-12-31)
+- gpu-window/patches/feature-only-build-verification.md: fresh prework + preselect-m3a-v2-feature.patch
+  (14 sections, no fuzz) -> full cmake build EXIT 0 in ~3m54s ([100%] llama-server).
+- Smoke a (no env): inert, coherent, 0 preselect lines. Smoke b (LLAMA_PRESELECT=1 no DIR +
+  CHECK=1, -lv 4): 'built sidecar copy at load from output.weight (q8_0) in 7.0 s', 32/32 check
+  lines mismatches=0 maxdiff=0 missing=0 (32 pos / 83 required rows / 0 missing), coherent.
+- Smoke c: LLAMA_NODE_TIMING=1 / LLAMA_ZERO_COUNT=1 produce ZERO output; no functional getenv
+  for measurement env names in feature-only sources; 0 measurement env strings in libllama.so.
+- Measurement patch dry-run on feature-only tree: exit 0 (all hunks apply); on base prework:
+  exit 1 with EXACTLY the 2 known embedded hunks (common.cpp #3, llama-model.cpp #1).
+- Repo clean, dev tree untouched, no leftover processes. RE-PUSH PACKAGE FULLY VERIFIED:
+  feature patch alone builds and delivers the complete feature; measurement code provably absent.
+
+## Zero-skip Z1-revised chunk 1: load-time exact column-layout copy (2026-12-31)
+Scope: load-time builder only (kernel + graph wiring are later chunks). Dev tree changes:
+- src/llama-model.h:874 member `zeroskip_copies` (map orig tensor name -> {values_col, scales_col}
+  tensors); :1183 method decl `load_tensors_zeroskip()`.
+- src/llama-model.cpp:2234 call site (after load_tensors_preselect); :2909-3105 the builder,
+  mirroring load_tensors_preselect structure (env gate LLAMA_ZEROSKIP=1, draft model_main guard,
+  arch==NEMOCHONK gate, per-buft tensor groups, ctxs_bufs ownership, LLAMA_LOG_INFO at -lv 4).
+- tools/preselect-bench/zeroskip_exact_bench.cpp: added ZSKIP_DUMP_DIR dump mode (writes
+  values_col.bin + scales_col.bin after the host exactness check, then exits; measurement aid).
+Builder: verbatim port of the bench host builder - for each blk.N.ffn_down.weight (dense) /
+blk.N.ffn_down_shexp.weight (shared) that is Q8_0: pull raw bytes, reorder to values_col[k*M+m]
+int8 + scales_col[b*M+m] fp16 original bits (scale-first 34B blocks, this fork). Originals stay;
+copies stored as new tensors on the originals' buft (ROCm0 GPU in the smoke). Non-Q8_0 in-scope
+matrices skipped with WARN (FITQ composition deferred). Routed *_exps out of scope.
+Tensor inventory (GGUF parsed): 4 dense blk.{0,1,38,39}.ffn_down.weight [12288,3072] q8_0
+40,108,032 B + 28 shared blk.{3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,
+32,33,34,36,37}.ffn_down_shexp.weight [4096,3072] q8_0 13,369,344 B = 534.8 MB; z0 extracted
+files verified byte-identical to raw GGUF tensor bytes.
+BUILD: reveries-dev.sh build exit 0; bench tool hipcc exit 0.
+BIT-IDENTITY vs bench builder (ZSKIP_DUMP_DIR vs LLAMA_ZEROSKIP_DUMP_DIR): blk.0 dense and blk.3
+shared, values_col AND scales_col ALL BYTE-IDENTICAL (cmp clean) - also proves the engine's
+in-memory tensor bytes are the raw GGUF bytes. Bench re-verified 0 dequantized diffs.
+SMOKE (base model, temp 0, 32 tokens, replay=off, -lv 4): log lines "uploaded 32 column-layout
+copies on ROCm0" + "4 dense ffn_down in 0.5 s (153 MB) + 28 shared ffn_down_shexp in 1.1 s
+(357 MB); originals kept" (host build 1.6 s total). VRAM used: baseline 16,226,897,920 B ->
+zeroskip 16,761,683,968 B = +534,786,048 B (~510 MiB, matches 534.8 MB expected; ~320 MB
+headroom left of 17.1 GB - tight, alloc-failure path logs WARN and keeps originals). Response
+content token-for-token IDENTICAL to the no-env baseline run (38.20 vs 38.09 t/s, noise) -
+graph unchanged as expected this chunk. Inertness: no env -> 0 zeroskip log lines.
+ERROR PATH: LLAMA_ZEROSKIP=1 + fixed-weights=fixed-5bit.gguf -> 32 WARN lines "skipping
+blk.N.ffn_down*.weight (fq5/fq5p5) - the exact column layout needs Q8_0 raw bytes; FITQ
+composition is deferred", no copies built, server runs coherently on the FITQ weights.
+
+## Z0-VRAM analysis: VRAM budget for the zero-skip kernel+wiring chunk (2026-12-31, analysis only)
+Baseline (bench config, base model, -c 8192 --io-engine reveries, one short GPU smoke):
+rocm-smi used 16,243,683,328 B of 17,095,983,104 B -> free ~813 MiB. Breakdown (server log):
+model buffers ROCm0 4379.31 MiB (plain weights incl. the 510 MiB down originals) / ROCm_Host
+46,512 MiB (experts 44.6 GiB + lazy); plan model 4379 + context 201 + compute 4665 + expert
+cache 5807 MiB; expert cache on GPU 5808 MiB + 4644 MiB lent into the compute buffer while
+writing; KV at 8k paged (64 MiB in RAM); link 28.5 GB/s from RAM. Planner does NOT see the
+copies: the no_alloc planning pass returns at llama-model.cpp:2195 before load_tensors_preselect/
+_zeroskip (:2233-2234), so no auto-shrink of the expert cache; with both env vars preselect
+allocates first and zeroskip's alloc fails -> WARN skip (originals kept). Placement mechanisms
+cited: io-engine.cpp:1549 (expert-ram -> llm_ffn_exps_cpu_override, common.h:1340-1352 regexes),
+arg.cpp:2793/2849 (-cmoe/-ncffn, dense regex matches ffn_down but NOT shexp, first N layers only),
+llama-model-loader.cpp:1251-1276 (lazy >=4 GiB auto), llama-model.cpp:1976-1991 (layer->device).
+Strategy table (gpu-window/z0-vram/strategy-table.md): (a) all 32 copies + originals kept =
++510 MiB, does NOT fit with preselect (896 vs 813 MiB free, over by ~83 MiB); (b) originals
+freed = net 0 + preselect fits (~427 MiB spare, ~2.3 ms/word combined) but needs prefill on the
+column layout (design open decision, HIGH engineering); (c) selective thresholds 60/70/80% =
+254/147/53.5 MB copies, 0.74/0.46/0.19 ms/word, all fit with preselect; (d) host-RAM paging
+REJECTED quantitatively (break-even zero rate 89-93% > measured max 86.3%; 7.6 vs 2.1 ms/word).
+RECOMMENDATION: (a) + explicit --moe-cache-mib ~5500 (-300 MiB cache ~ -92 experts ~ +0.7pp
+miss ~ +9 us/token) so both features fit with ~224 MiB spare at ~2.3 ms/word combined [model] -
+zero extra engine code; (b) deferred (prefill rewiring not worth it for a cache lever that
+costs ~nothing). Captain decision: accept the ~0.7pp expert-miss increase for both-features-
+together (or prefer (b) later); everything else is engineering (exact cache size, optional
+planner-awareness patch, wiring details). Outputs: gpu-window/z0-vram/ (measurement.md,
+strategy-table.md, server-bench-config.log, rocm-smi.txt, resp.json).
+
+## Zero-skip Z1-revised chunk 2: kernel + graph wiring (2026-12-31)
+Implemented: ggml_internal_zeroskip_down op (HIP kernels in ggml-cuda/internal-ops.cu following
+the proven bench arm b3: device-side nonzero-k index from the quantized codes, cooperative
+column reads, k-split two-stage reduce partials M*S_SPLIT, fixed grid (M/1024)x32, RROW=1024
+S_SPLIT=32 NS2=8; CPU fallback in ggml-cpu/ops.cpp using quantize_row_q8_0), workspace in
+common-context.cuh + cleanup in ggml-cuda.cu; wiring build_zeroskip_down in llama-graph.cpp
+intercepted at the top of build_lora_mm (guards: NEMOCHONK arch, env LLAMA_ZEROSKIP=1, copy
+exists, Q8_0, no fold/LoRA/scales, decode n_tokens 1..4; prefill keeps the original gemm);
+check mode LLAMA_ZEROSKIP_CHECK=1 (common.cpp cb_eval compares zs_out_<tensor> vs zs_full_<tensor>
+per eval: maxrel/maxabs/over-tolerance). The op quantizes the input with the engine's OWN
+quantizer (quantize_row_q8_1_cuda, the native MMVQ call) so the input form is bit-identical to
+the current path (mulmat-mechanism.md). Wired set = single readable list LLAMA_ZEROSKIP_WIRED_NAMES
+(src/llama-model.cpp, shared by loader + wiring): strategy (c) 13 matrices (dense blk.0/1/38 +
+shared blk.3/4/5/7/8/10/33/34/36/37; recomputed from Z0 dumps, matches z0-vram table; blk.39
+57.6% excluded). The loader now builds copies ONLY for the wired set (one-parameter build
+threshold; both VRAM numbers reported: all-32 +510 MiB chunk-1 state vs wired-13 +242 MiB).
+BUILD exit 0. Bugs fixed during bring-up: HIP gfx1200 needs 64-bit ballot/shuffle masks; missing
+__syncthreads before reading the shared index count (stale n_nz -> first-eval-only corruption);
+std::find pointer comparison in the loader filter (built zero copies).
+CORRECTNESS (3 prompts x 64 tokens + prefill, 3601 check lines): worst maxabs 1.221e-04 (float
+reduction-order noise, as designed); worst maxrel 3.0 only on near-zero outputs (abs <= 1.2e-4);
+over-tol(rel>1e-3) 996/~11.6M (0.0086%, all near-zero rel artifacts). Token-for-token vs no-env
+baseline: prompt 3 identical, prompts 1-2 had near-tie argmax flips (char 291/300 late, char
+49/271 early); stage-2 atomics make the op run-to-run nondeterministic at noise level. Exact
+match NOT guaranteed - the design's open bit-exactness-policy decision (b).
+SPEED (interleaved A/B, 4 pairs x medians of 3, uniq2-8k, ab-results.txt): paired deltas
+{+0.215, +0.092, -0.518, +0.198} ms/tok, mean -0.003, median +0.145, std 0.348; mean t/s
+OFF 38.77 = ON 38.77. Model 0.74 ms/word NOT reproduced. Explanation (LLAMA_NODE_TIMING,
+last 200 decode evals): eval loop is HOST-BOUND (host_ms ~20.7 ms of ~25 ms token; 5093 nodes x
+~4 us); ON vs OFF host_ms unchanged (20.61 vs 20.70 - extra ~39 launches/token cost < 0.1 ms),
+dev_ms -0.139 ms = the A/B median (+0.145) exactly. In-graph bandwidth recalibration (z0-graph:
+259-261 vs 397-414 GB/s standalone) shrinks the per-matrix saving and in a host-bound loop only
+the LAST layers' device work is on the critical path. Net in-engine saving of the wired set
+~0.14 ms/tok (~0.5%), not 0.74.
+VRAM: zeroskip alone +262,889,472 B (~251 MiB); both-env (preselect load-time build + zeroskip)
++660,676,608 B (~630 MiB), ~199 MiB headroom left - coexist, coherent. Inertness: no env -> 0
+lines. Prefill unchanged (ON ~1163 vs OFF ~1162 t/s mean, <0.1%). FITQ config: 13 WARN skips
+(fq5/fq5p5 named), no copies, clean fallback, coherent. Results: gpu-window/z0-wire/
+(summary.md, ab-results.txt, server logs).
+
+## Patch-hygiene: three-way split (feature / zeroskip-experiment / measurement) (2026-12-31)
+The dev tree gained the zero-skip experiment (Z1-revised chunks 1+2) since the v2 split; the
+diff is now split into THREE layered patches (constructed via variant trees: F-tree = prework +
+feature-only variants, FZ-tree = F-tree + zeroskip variants; patches = diff prework->F,
+diff F->FZ, diff FZ->dev, so the combined application reproduces the dev tree by construction).
+New patches in gpu-window/patches/: preselect-m3a-v3-feature.patch (65,780 B, sha256
+cb751880c5a16dbae7ec5632ece1ce56232e027dfc0a80338ff10f2239e7fb87, 14 file sections),
+zeroskip-experiment.patch (39,789 B, sha256 4c2afee89f7f3ee8f9961cf09499c83464a5598bd60f2bef9d78922801050464,
+9 sections), dev-measurements.patch refreshed (18,892 B, sha256 fb7f3084d8c9e4f4fbb75fd3f2c3e3bf5fb7404ab0f33ed5b883f8568c41ceca,
+6 sections; was 18,255 B / 9355b88a...).
+VERIFICATION: feature alone on fresh prework exit 0 (0 failed hunks); zeroskip alone exit 1 with
+exactly 6 failed hunks, all structurally embedded in feature-added code (common.cpp ZEROSKIP_CHECK
+hunk, ops.cpp registration entry, ggml-cuda.cu workspace free, internal-ops.cu registration entry,
+llama-model.cpp call site, llama-model.h zeroskip_copies member — each one's context references
+preselect lines absent from the base tree); measurement alone exit 1 with exactly the 2 known
+embedded hunks (common.cpp ZEROCOUNT/DUMP blocks, llama-model.cpp dump hook) — the NODE_TIMING
+hunk now applies alone on base (a spurious-blank-line artifact in the v2 F-variant surgery was
+fixed during this refresh). Combined feature->zeroskip->measurement on fresh prework: all exit 0,
+diff -r vs dev tree shows ZERO content differences (only the pre-existing gated-delta-net-mma.cu.orig
+junk). Feature->measurement WITHOUT zeroskip: both exit 0, diff vs dev shows ONLY the 9 zeroskip
+files' content — the feature patch remains independently complete if zero-skip is declined;
+applying zeroskip on top then reproduces dev exactly. -fsyntax-only: all 7 changed .cpp files
+pass in BOTH the feature-only and feature+zeroskip trees (compile_commands.json with source root
+swapped; nemochook.cpp via the llama-model.cpp command).
+JUDGMENT CALLS: (1) `#include <map>` in common.cpp moved from measurement (v2) to the ZEROSKIP
+patch — the ZEROSKIP_CHECK block uses std::map and the feature+zeroskip tree must compile without
+measurement; the measurement blocks (ZEROCOUNT/DUMP_ACT) also use std::map and layer after
+zeroskip so they still get it combined. (2) nemochook.cpp has NO zeroskip hunks (chunk-2 wiring
+went into build_lora_mm in llama-graph.cpp) — feature-only, unchanged from v2. (3) Comment
+references to measurement/zeroskip env names inside check-mode blocks are comments only.
+(4) .orig junk excluded from all patches. SPLIT-NOTES.md updated with the three-way classification
+table, sha256s and verification results. Repo working tree untouched (git status --porcelain
+empty); dev tree read-only.
+
+=== Zero-skip Z1-revised CHUNK 3 (2026-12-31): determinism fix + bounded overhead investigation ===
+TASK 1 (determinism fix) - DONE, verified. Two run-to-run nondeterminism sources in
+ggml_internal_zeroskip_down (ggml/src/ggml-cuda/internal-ops.cu): (1) stage-2 atomicAdd reduce ->
+replaced with deterministic single-grid kernel zeroskip_stage2 (~line 1427): one block per
+256-row tile reduces ALL ZS_S_SPLIT slices in fixed ascending order, writes out[m] directly, no
+atomicAdd/no memset (kernels per matrix/token 5 -> 4); (2) index kernel warp-ballot +
+shared-counter atomicAdd (~line 1350, zeroskip_index) - the REAL source: same nonzero-k SET but
+different ORDER across warps -> different stage-1 chunk splits -> different float sums run-to-run;
+replaced with deterministic two-pass build (per-thread counts s_count[256], prefix sums by thread
+0 into s_base[256], fixed thread-major write, two __syncthreads). CPU fallback already
+deterministic - unchanged. Added FNV-1a 64-bit zs_hash of the zs output to the zeroskip-check log
+line (common/common.cpp ~2611). VERIFY: build exit 0; two server runs (LLAMA_ZEROSKIP=1+CHECK=1,
+3 prompts x 64 tokens, /tmp/zs3-smoke/run1.log vs run2.log): zs_hash sequences IDENTICAL (3601
+lines each, all matching); base engine also run-to-run deterministic. Check mode run1: worst
+maxabs 9.918e-05 (better than chunk 2's 1.221e-04), worst maxrel 1.700 (near-zero only), over-tol
+1054 lines (~0.009% of ~11.6M compared, all near-zero rel artifacts abs <= 1e-4). Temp-0 token
+match vs no-env baseline: prompt 2 IDENTICAL 64/64; prompt 1 diverges char 291/300 (late near-tie
+flip); prompt 3 char 29/177 (early flip) - deterministic reduce removed run-to-run noise but NOT
+the reduction-order difference vs the current path; rare deterministic near-tie flips remain
+(design addendum open question b).
+TASK 2 (bounded overhead investigation):
+(a) per-launch overhead MEASURED, not the cause of the gap: empty-kernel launch 2.49 us (HIP
+micro-bench /tmp/zs3_launch_bench); zs op = 4 kernels x 13 matrices = 52 launches/token vs native
+~26 -> +26 extra ~= 0.065 ms/token pure launch overhead; nodetiming host_ms ON vs OFF unchanged
+(< 0.1 ms) - consistent.
+(b) retune sweep RROW x S_SPLIT on shared matrix blk3 (3072x4096, zero frac 0.837), bench arm b3
+ms/iter: RROW 256: 0.0313/0.0315/0.0386; 512: 0.0311/0.0228/0.0235; 1024: 0.0314/0.0228/0.0189
+(S_SPLIT 8/16/32) - current config RROW=1024/S_SPLIT=32 already OPTIMAL, no change applied
+(/tmp/zs3-retune.txt).
+(c) final interleaved A/B, 6 pairs, deterministic op, PINNED full io-engine config. METHODOLOGY
+ANOMALY (documented): first A/B attempt ran ON arms with DEGRADED io-engine auto-tune (expert-ram
+fell back to 11.2 GiB + load-mode mmap - previous server's ~45 GiB not released / memory
+fragmented at startup; io-engine budgets from MemFree and needs ~59 GiB available for experts +
+reservations) -> invalid, kept as gpu-window/z0-wire/ab-results-c3-INVALID-degraded-config.txt.
+Fix: pin full config explicitly (io-engine expert-ram=all,ram-max=off + CLI --fit off +
+--load-mode dio --moe-cache-mib 5807 --cache-ram 4407), gate each arm on MemFree > 52 GiB with
+model-file page-cache eviction (posix_fadvise DONTNEED), verify config per arm with functional
+retry (server started in-function so wait actually waits - the earlier $()-command-substitution
+pattern orphaned servers so wait never waited; root cause of the degradation). Valid run
+ab-results-c3f.txt, all 12 arms full config (expert-ram=all, load-mode=dio verified in logs).
+8k decode temp 0 unique prose medians of 3, interleaved off/on, paired deltas ms/tok:
++0.291/+0.313/+0.211/+0.291/+0.265/+0.312 -> MEAN +0.281, MEDIAN +0.291, STD 0.039, n=6, all
+positive (~+1.1%); pooled off 38.48 -> on 38.88 t/s. Chunk 2 (nondeterministic op, 4 pairs) was
+mean -0.003 / median +0.145 / std 0.348 - the determinism fix removed the run-to-run noise and the
+saving is now tight and consistently positive. Nodetiming (last 200 decode evals, nt-c3f logs):
+OFF host=20.704 dev=25.018; ON host=20.449 dev=24.702 -> dev_ms delta +0.316 ms/eval matches the
+wall-clock saving (on the critical path). Gap vs the 0.74 ms/word model explained by: in-graph
+bandwidth recalibration (z0-graph: zs node 259-261 GB/s vs native MMVQ full gemv 293-305 GB/s
+in-graph - the native kernel is ~1.8x faster than the bench's simple gemv the model was calibrated
+against), host-bound eval loop (host_ms ~20.5-20.7 of ~25.5 ms/token), launch overhead 0.065
+ms/token.
+VERDICT (pre-agreed rule: < ~0.3 ms/tok -> not worth it; >= ~0.5 -> report config): measured mean
++0.281 / median +0.291 ms/tok (max pair 0.313) - at/below the 0.3 threshold => per the rule
+zero-skip Z1-revised is NOT WORTH IT on this hardware in its current form (~1.1% decode saving,
++251 MiB VRAM, near-tie argmax flips vs baseline in 2 of 3 prompts over 192 tokens, new op +
+wiring + check-mode complexity); borderline (some pairs reach 0.31) - captain may weigh ~1.1%
+against the costs. Full write-up: gpu-window/z0-wire/chunk3-summary.md.
+Dev tree changes this chunk (uncommitted, in bench/work/dev/src): internal-ops.cu (deterministic
+stage-2 + deterministic two-pass index), common.cpp (zs_hash in check-mode log). Repo working
+tree untouched (git status --porcelain empty); no servers left running.
+
+=== Task test with the captain's harness (9060xt/task-test @ c70673a): base-plain vs base-preselect ===
+Harness copied OUT of the repo to /home/pav/opt/nemochonk/task-test-captain/ (README.md, tasktest.py,
+questions.jsonl, LICENSES.md, .gitignore); `python3 tasktest.py check` -> "ok: 310 questions,
+scoring works" exit 0. Build: DEV NATIVE build (preselect exists only there; NOT the Docker image
+his README references). Both arms: base model, --ctx-size 262144 --parallel 1, no draft, io-engine
+pinned IDENTICALLY (expert-ram=all,ram-max=off,--fit off,load-mode dio,moe-cache 5807,cache-ram
+4407; replay=off = io-engine default), harness settings temp 1.0/top_k 40/top_p 1.0/min_p 0.05/
+reasoning_effort low with per-question seeds. /props n_ctx=262144 and /apply-template
+reasoning_effort-low pre-checks both pass.
+GATE CHECK (M3c): arm-2-config server with LLAMA_PRESELECT=1 + LLAMA_NODE_TIMING=1 + -lv 4, 3
+questions with harness-exact payloads -> **gate ALLOWED**: zero "preselect: request uses full layer"
+lines; code basis: default sampler chain (common/common.h:275-285) applies MIN_P BEFORE
+TEMPERATURE (temp_before_min_p false), min_p 0.05 >= exp(-3)=0.049787, top_p 1.0 off; proof the
+op ran: decode nodetiming nodes=5110 with preselect vs base 5093 (+17 graph nodes); no
+LLAMA_PRESELECT_FORCE used.
+RUNS (one GPU job at a time, ~45 min --until caps, clean stops exit 1 = time-capped partial):
+base-plain 127/310 answered, 97 right (76%), 0 cut off, 0 empty, median 37.0 tok/s (09:48 cap);
+base-preselect (LLAMA_PRESELECT=1 load-time build ~7 s, no DIR, no check mode) 137/310 answered,
+104 right (76%), 0 cut off, 0 empty, median 38.5 tok/s (10:34 cap), zero gate block lines.
+COMPARE (tasktest.py compare base-plain base-preselect): 127 common answers; knowledge 73 vs 73
+of 86, facts 24 vs 24 of 41; only-plain right 0, only-preselect right 0; together loses +0.0
+points, range +0.0 to +0.0: no difference shown. Answer divergence computed on the intersection:
+**full answer text bit-identical 127/127 (100.0%)**, identical got/ok/token counts — same seeds +
+gate-safe chain + bit-exact candidate logits => identical sampling trace. Speed lines 37.0 vs
+38.5 tok/s are per-question medians (include prefill, different mixes) — NOT a controlled speed
+measurement. VERDICT: preselection costs ZERO knowledge on his harness (first partial round; his
+protocol says decide after two complete rounds). Summary: gpu-window/task-test-preselect/summary.md;
+results: /home/pav/opt/nemochonk/task-test-captain/results/. Repo working tree untouched
+(git status --porcelain empty); no servers left running.
+
+=== Full 8-bit stack measurement (captain: 'do zero skip and remeasure') ===
+4 cells, dev native build, base model, 8k decode temp 0 unique prose (uniq2-8k-{a,b,c} n_predict
+256), 3 runs/cell/round, 3 rounds ROTATED (r1 A B C D / r2 D C B A / r3 B D A C), LLAMA_NODE_TIMING=1
+on all cells, io-engine pinned identically to chunk-3 final A/B. Raw data + summary in
+gpu-window/z0-wire/stack-ab/. RESULTS (median of 9 runs/cell): A plain 38.463 t/s (25.999 ms/tok);
+B preselect 40.181 t/s (+1.111 ms/tok, +4.27%); C zeroskip 38.895 t/s (+0.289, +1.11%); D BOTH
+40.724 t/s (24.556 ms/tok, +1.443 ms/tok, +5.55%). Paired per-round deltas consistent (B +1.07..1.17,
+C +0.29..0.31, D +1.43..1.50). ADDITIVITY: wall clock B+C=1.400 vs D=1.443 (ratio 1.03); nodetiming
+dev_ms B+C=1.485 vs D=1.489 (ratio 1.00) — the stack adds up. Node counts: A/C=5093, B/D=5104
+(preselect +11 nodes; zeroskip replaces gemm 1:1). VRAM after runs: A 16.41 GB; B +388.7 MiB;
+C +262.0 MiB; D +621.4 MiB (+631.4 after load, matches chunk-2 smoke ~+630 MiB) — D leaves only
+~30 MiB free of 17.10 GB (tight but all 9 D runs completed coherently). Token match vs A (text,
+same payloads/rounds): B 9/9 bit-identical (preselect bit-exact); C 0/9 and D 0/9 — all divergences
+are EARLY DETERMINISTIC near-tie argmax flips (same char in all rounds: 3/8/348 of ~550-950 chars;
+corpus-email continuations); texts coherent (0 empty, lengths +-2). VERDICT: best measured 8-bit
+speed with everything enabled = 40.72 t/s median (+5.55% vs plain); the stack adds up; caveats are
+the ~30 MiB VRAM headroom and the zeroskip near-tie flips (preselect alone is bit-exact).
+Repo working tree untouched; no servers left running.
+
+=== Repush preparation (captain authorized the push; staging only, NO commit/push by preparer) ===
+STEP 1: three-way patch split regenerated from the current dev tree (layered-diff method,
+surgery /tmp/split3_surgery.py + generation /tmp/split3_gen_v4.py; chunk-3 changes are
+ZEROSKIP-category only). New sha256s: preselect-m3a-v4-feature.patch 65,780 B
+cb751880c5a16dbae7ec5632ece1ce56232e027dfc0a80338ff10f2239e7fb87 (byte-identical to v3 —
+feature content unchanged in chunk 3); zeroskip-experiment.patch 40,494 B
+56516aea6dbe262689ff6769560ab8a60d36b881d0a5d6a77660627cbc1c090c (was 39,789 B / 4c2afee8...,
++705 B chunk-3 determinism fix + zs_hash); dev-measurements.patch 18,892 B
+fb7f3084d8c9e4f4fbb75fd3f2c3e3bf5fb7404ab0f33ed5b883f8568c41ceca (byte-identical to v3).
+VERIFICATION: feature alone on fresh prework exit 0 (0 failed hunks); zeroskip alone exit 1
+with the same 6 known embedded hunks as v3; measurement alone exit 1 with the same 2 known
+embedded hunks; combined feature->zeroskip->measurement all exit 0 with diff -r vs dev showing
+ZERO non-.orig content differences; feature+measurement without zeroskip differs from dev ONLY
+by the 9 zeroskip files; -fsyntax-only ALL OK (7 .cpp files) in both the feature-only and
+feature+zeroskip trees. SPLIT-NOTES.md appended with the v4 refresh note.
+STEP 2: branch working tree (preselect-m3a) updated and STAGED (git add 9060xt/preselect-m3a/):
+preselect-m3a.patch <- v4 feature patch; zeroskip-experiment.patch added; LOG.md refreshed
+from gpu-window/LOG.md; B5-M3-INTEGRATION.md refreshed from tools/ (content identical, no
+diff); ZEROSKIP-DESIGN.md added from tools/; REPORT.md had an 'Update 2026-12-31' section
+appended (original text intact above) covering the captain-review fixes, load-time build,
+three-way split, zero-skip chunks 1-3 + full stack measurement, captain-harness result,
+draft-factors resolution, mul_mat mechanism, and the FITQ-negative file-sizes correction.
+dev-measurements.patch deliberately NOT added to the branch (dev-only per review point 7).
+git status --short shows ONLY the 5 intended 9060xt/preselect-m3a/ entries staged; HEAD
+unchanged (4c7b69d) — nothing committed, nothing pushed; awaiting the captain's commit+push.
+Dev tree read-only throughout; repo working tree otherwise untouched.

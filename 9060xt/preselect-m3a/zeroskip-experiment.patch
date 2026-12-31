@@ -1,0 +1,805 @@
+diff -ruN /tmp/split3/F-tree/common/common.cpp /tmp/split3/FZ-tree/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -27,6 +27,7 @@
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
++#include <map>
+ #include <random>
+ #include <regex>
+ #include <sstream>
+@@ -2355,6 +2356,78 @@
+         };
+     }
+ 
++    // Z1-revised chunk 2 check mode (dev-only, opt-in via env LLAMA_ZEROSKIP_CHECK=1, only
++    // meaningful when LLAMA_ZEROSKIP wires the zero-skip op): for each wired down matrix the
++    // graph builds the zero-skip op output (named "zs_out_<tensor>") beside the original-path
++    // gemm output on the SAME input (named "zs_full_<tensor>"). After each eval, compare the
++    // two on host: max rel diff and the count over the tolerance (1e-3 rel). The comparison is
++    // vs the current-path gemm on the same input form (the op quantizes the input with the
++    // engine's own quantizer - see gpu-window/z0-graph/mulmat-mechanism.md), NOT vs F64: the
++    // expected difference is reduction-order float noise only, so 1e-3 rel is ~100x headroom
++    // over the expected ~1e-5. Run with replay=off: replayed graphs do not re-fire the
++    // scheduler eval callback per node (see LLAMA_ZERO_COUNT).
++    // fprintf(stderr) like the other dev patches: stderr is visible at any verbosity.
++    if (getenv("LLAMA_ZEROSKIP_CHECK")) {
++        cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
++            static std::map<std::string, std::pair<std::vector<float>, std::vector<float>>> pair; // matrix -> {zs, full}
++            static uint64_t total_compared = 0, total_over = 0;
++            static double total_maxrel = 0.0;
++            const char * nm = t->name;
++            const bool is_zs   = strncmp(nm, "zs_out_", 7) == 0;
++            const bool is_full = strncmp(nm, "zs_full_", 8) == 0;
++            if (ask) return is_zs || is_full;
++            if (!is_zs && !is_full) return true;
++            const size_t nb = ggml_nbytes(t);
++            if (nb == 0 || nb > 64u*1024u*1024u || t->type != GGML_TYPE_F32) return true;
++            std::vector<char> buf(nb);
++            ggml_backend_tensor_get(t, buf.data(), 0, nb);
++            std::vector<float> v((const float *) buf.data(), (const float *) buf.data() + nb/sizeof(float));
++            const std::string key = is_zs ? nm + 7 : nm + 8;
++            auto & p = pair[key];
++            if (is_zs) {
++                p.first = std::move(v);
++            } else {
++                p.second = std::move(v);
++            }
++            if (!p.first.empty() && !p.second.empty()) {
++                constexpr double TOL = 1e-3; // rel tolerance; expected diff is reduction-order float noise (~1e-5)
++                const size_t n = std::min(p.first.size(), p.second.size());
++                double maxrel = 0.0, maxabs = 0.0;
++                size_t over = 0;
++                for (size_t i = 0; i < n; i++) {
++                    const double a = p.first[i], b = p.second[i];
++                    const double rel = std::fabs(a - b) / std::max(std::fabs(b), 1e-30);
++                    maxrel = std::max(maxrel, rel);
++                    maxabs = std::max(maxabs, std::fabs(a - b));
++                    if (rel > TOL) {
++                        over++;
++                    }
++                }
++                total_compared += n;
++                total_over += over;
++                total_maxrel = std::max(total_maxrel, maxrel);
++                // FNV-1a 64-bit hash of the zs output bytes (Z1-revised chunk 3: run-to-run
++                // determinism check - the same input must give a bit-identical hash)
++                uint64_t zs_hash = 14695981039346656037ull;
++                for (float fv : p.first) {
++                    uint32_t u;
++                    memcpy(&u, &fv, 4);
++                    for (int b = 0; b < 4; b++) {
++                        zs_hash ^= (u >> (8*b)) & 0xFF;
++                        zs_hash *= 1099511628211ull;
++                    }
++                }
++                fprintf(stderr, "zeroskip-check: matrix=%s n=%zu maxrel=%.3e maxabs=%.3e over_tol(%.0e)=%zu zs_hash=%016llx (totals: compared=%llu over=%llu maxrel=%.3e)\n",
++                        key.c_str(), n, maxrel, maxabs, TOL, over, (unsigned long long) zs_hash,
++                        (unsigned long long) total_compared, (unsigned long long) total_over, total_maxrel);
++                p.first.clear();
++                p.second.clear();
++            }
++            return true;
++        };
++        fprintf(stderr, "ZEROSKIP-CHECK armed via LLAMA_ZEROSKIP_CHECK (run with replay=off)\n");
++    }
++
+     cparams.offload_kqv       = !params.no_kv_offload;
+     cparams.no_perf           = params.no_perf;
+     cparams.op_offload        = !params.no_op_offload;
+
+diff -ruN /tmp/split3/F-tree/ggml/src/ggml-cpu/ops.cpp /tmp/split3/FZ-tree/ggml/src/ggml-cpu/ops.cpp
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -7,6 +7,8 @@
+ #include "ggml.h"
+ #include "unary-ops.h"
+ #include "vec.h"
++#include "quants.h"
++#include "ggml-common.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -12565,6 +12567,70 @@
+ 
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
++// ggml_internal_zeroskip_down (Z1-revised chunk 2): naive single-threaded reference of the
++// zero-skip down gemv on the exact column-layout copy. The input is quantized with the engine's
++// own quantizer (quantize_row_q8_0, the same call the CPU mul_mat path makes - see
++// gpu-window/z0-graph/mulmat-mechanism.md), so the op reads the input in exactly the form the
++// current CPU path uses; columns whose quantized code is 0 contribute exactly zero and are
++// skipped. The HIP implementation in ggml-cuda/internal-ops.cu follows the proven bench arm b3.
++//   src: values I8 [M, K] (values_col[k*M + m]), scales F16 [M, K/32] (scales_col raw bits),
++//        x F32/BF16 [K, n_tokens]
++//   dst: F32 [M, n_tokens]
++static void ggml_compute_forward_zeroskip_down(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    if (params->ith != 0) {
++        return; // single-threaded reference
++    }
++    const ggml_tensor * V = dst->src[0];
++    const ggml_tensor * S = dst->src[1];
++    const ggml_tensor * x = dst->src[2];
++
++    GGML_ASSERT(V->type == GGML_TYPE_I8 && S->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT((x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) &&
++        V->ne[0] == dst->ne[0] && V->ne[1] == x->ne[0] && S->ne[0] == V->ne[0] &&
++        S->ne[1] == V->ne[1]/32 && dst->ne[1] == x->ne[1]);
++    GGML_ASSERT(ggml_is_contiguous(V) && ggml_is_contiguous(S) && ggml_is_contiguous(x) &&
++        ggml_is_contiguous(dst));
++
++    const int M = (int) V->ne[0], K = (int) V->ne[1];
++    const int n_tokens = (int) x->ne[1];
++    const int8_t * V_d  = (const int8_t *) V->data;
++    const uint16_t * S_d = (const uint16_t *) S->data;
++
++    std::vector<block_q8_0> q8(K/32);
++    for (int t = 0; t < n_tokens; t++) {
++        // the engine's own CPU quantizer: bit-identical input form to the native CPU path
++        if (x->type == GGML_TYPE_F32) {
++            quantize_row_q8_0((const float *) x->data + (size_t) t*x->ne[0], q8.data(), K);
++        } else {
++            std::vector<float> xf(K);
++            const ggml_bf16_t * xb = (const ggml_bf16_t *) x->data + (size_t) t*x->ne[0];
++            for (int k = 0; k < K; k++) {
++                xf[k] = ggml_bf16_to_fp32(xb[k]);
++            }
++            quantize_row_q8_0(xf.data(), q8.data(), K);
++        }
++        float * out = (float *) dst->data + (size_t) t*dst->ne[0];
++        for (int m = 0; m < M; m++) {
++            float acc = 0.0f;
++            for (int blk = 0; blk < K/32; blk++) {
++                const block_q8_0 * xb = q8.data() + blk;
++                const float dx = ggml_fp16_to_fp32(xb->d);
++                const float dw = ggml_fp16_to_fp32(*(const ggml_fp16_t *) (S_d + (size_t) blk*M + m));
++                for (int j = 0; j < 32; j++) {
++                    if (xb->qs[j] == 0) {
++                        continue; // exact zero column: contributes exactly zero
++                    }
++                    const int k = blk*32 + j;
++                    acc += (float) V_d[(size_t) k*M + m] * dw * ((float) xb->qs[j] * dx);
++                }
++            }
++            out[m] = acc;
++        }
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+@@ -12574,6 +12640,7 @@
+     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+     { "ggml_internal_nemochonk_preselect", ggml_compute_forward_nemochonk_preselect },
++    { "ggml_internal_zeroskip_down",      ggml_compute_forward_zeroskip_down      },
+ };
+ 
+ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+
+diff -ruN /tmp/split3/F-tree/ggml/src/ggml-cuda/common-context.cuh /tmp/split3/FZ-tree/ggml/src/ggml-cuda/common-context.cuh
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -238,6 +238,32 @@
+         return p;
+     }
+ 
++    // device workspace of the ggml_internal_zeroskip_down internal op (Z1-revised chunk 2), same
++    // per device+stream pattern: allocated on first use, fixed size, never per call (replay-safe).
++    // Layout: Q8_1 input buffer [(ZS_MAX_K/32) block_q8_1] + nonzero-k index [ZS_MAX_K] int32
++    // + count int32 + stage-1 partials [ZS_MAX_M * ZS_S_SPLIT] float.
++    void * zeroskip_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
++    size_t zeroskip_workspace_sizes[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
++
++    static size_t zeroskip_workspace_size() {
++        return (size_t) (12288/32)*sizeof(block_q8_1) + (size_t) 12288*sizeof(int32_t) + sizeof(int32_t)
++             + (size_t) 4096*32*sizeof(float);
++    }
++
++    void * zeroskip_workspace() {
++        const size_t need = zeroskip_workspace_size();
++        void * & p = zeroskip_workspaces[device][curr_stream_no];
++        size_t & sz = zeroskip_workspace_sizes[device][curr_stream_no];
++        if (sz < need) {
++            ggml_cuda_set_device(device);
++            if (p != nullptr) {
++                CUDA_CHECK(cudaFree(p));
++            }
++            CUDA_CHECK(cudaMalloc(&p, need));
++            sz = need;
++        }
++        return p;
++    }
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+     cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
+ #endif
+
+diff -ruN /tmp/split3/F-tree/ggml/src/ggml-cuda/ggml-cuda.cu /tmp/split3/FZ-tree/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1058,6 +1058,10 @@
+             if (preselect_workspaces[i][j] != nullptr) {
+                 CUDA_CHECK(cudaFree(preselect_workspaces[i][j]));
+             }
++            if (zeroskip_workspaces[i][j] != nullptr) {
++                CUDA_CHECK(cudaFree(zeroskip_workspaces[i][j]));
++            }
++        }
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+         if (cublaslt_handles[i] != nullptr) {
+             CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i]));
+
+diff -ruN /tmp/split3/F-tree/ggml/src/ggml-cuda/internal-ops.cu /tmp/split3/FZ-tree/ggml/src/ggml-cuda/internal-ops.cu
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -5,6 +5,7 @@
+ #include "kv-attn.cuh"
+ #include "kv-paging.cuh"
+ #include "post.cuh"
++#include "quantize.cuh"
+ #include "top-k-mask.cuh"
+ 
+ #include <algorithm>
+@@ -1320,6 +1321,171 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++// ggml_internal_zeroskip_down (Z1-revised chunk 2, tools/ZEROSKIP-DESIGN.md): zero-skip down
++// gemv on the exact column-layout copy of a dense/shared down matrix (captain review point 3).
++//   src: values I8 [M, K] (values_col[k*M + m], original quantized values, verbatim),
++//        scales F16 [M, K/32] (scales_col[b*M + m], original block-scale bits, verbatim),
++//        x F32/BF16 [K, n_tokens] (the down input, decode-shaped)
++//   dst: F32 [M, n_tokens]
++// The input is quantized with the engine's OWN quantizer (quantize_row_q8_1_cuda, the same call
++// the native MMVQ path makes at mmvq.cu:1929), so the op reads the input in exactly the form the
++// current path uses (gpu-window/z0-graph/mulmat-mechanism.md); the nonzero-k index is built from
++// the quantized codes (q == 0 columns contribute exactly zero, so skipping them is exact).
++// Kernels follow the proven bench arm (b3, tools/preselect-bench/zeroskip_exact_bench.cpp and
++// gpu-window/z0-exact/summary.txt): cooperative column reads (NO scattered 32-B reads),
++// k-split two-stage reduce with partials M*S_SPLIT. Stage 2 is a deterministic single-grid
++// reduce (one block per 256-row tile, fixed ascending slice order, direct write - no
++// atomicAdd, no memset; Z1-revised chunk 3 determinism fix), fixed grid (M/RROW) x S_SPLIT
++// with RROW=1024, S_SPLIT=32 (bench sweep), replay-recordable.
++#define ZS_RROW     1024   // rows per stage-1 block (must divide M; 3072 = 3*1024)
++#define ZS_S_SPLIT  32     // k-list splits (bench sweep best)
++#define ZS_MAX_K  12288    // largest wired K (dense)
++#define ZS_MAX_M   4096    // largest wired M
++#define ZS_NSUB     4      // ZS_RROW / 256 row-tiles per thread
++
++// stage 0b: build the nonzero-k index from the quantized input codes (one block per token).
++// Deterministic two-pass: per-thread counts, prefix sums by thread 0, then a fixed thread-major
++// write order - no atomics, so the list order (and thus the stage-1 chunk split) is identical
++// run-to-run for the same input.
++__global__ void zeroskip_index(const block_q8_1 * __restrict__ q8, int * __restrict__ idx,
++                               int * __restrict__ n_nz_out, int K) {
++    __shared__ int s_count[256];
++    __shared__ int s_base[256];
++    const int tid = threadIdx.x;
++    int cnt = 0;
++    for (int k = tid; k < K; k += blockDim.x) {
++        if (q8[k >> 5].qs[k & 31] != 0) {
++            cnt++;
++        }
++    }
++    s_count[tid] = cnt;
++    __syncthreads();
++    if (tid == 0) {
++        int total = 0;
++        for (int i = 0; i < (int) blockDim.x; i++) {
++            s_base[i] = total;
++            total += s_count[i];
++        }
++        n_nz_out[0] = total;
++    }
++    __syncthreads();
++    int pos = s_base[tid];
++    for (int k = tid; k < K; k += blockDim.x) {
++        if (q8[k >> 5].qs[k & 31] != 0) {
++            idx[pos++] = k;
++        }
++    }
++}
++
++// stage 1: grid (M/ZS_RROW) x ZS_S_SPLIT blocks. Block (r, s) handles rows [r*ZS_RROW, ...) and
++// a contiguous chunk of the nonzero-k list; per nonzero k its warps read ZS_RROW contiguous
++// bytes of that column (cooperative, no scattered 32-B sector reads). Partials are indexed by
++// k-chunk, so partials size = M * ZS_S_SPLIT (NOT nb * M - the b-split partials tax kills the
++// shared shape at typical zero rates).
++__global__ void zeroskip_stage1(const int8_t * __restrict__ V,      // values_col [M, K]
++                                const uint16_t * __restrict__ S,    // scales_col raw fp16 bits [M, K/32]
++                                const block_q8_1 * __restrict__ q8, // quantized input (one token)
++                                const int * __restrict__ idx,       // nonzero-k list
++                                const int * __restrict__ n_nz,      // list length
++                                float * __restrict__ partials,      // [(r*ZS_S_SPLIT + s)] * ZS_RROW + row
++                                int K, int M) {
++    const int r = blockIdx.x / ZS_S_SPLIT;
++    const int s = blockIdx.x % ZS_S_SPLIT;
++    const int tid = threadIdx.x;
++    const int m0 = r * ZS_RROW;
++    const int n = *n_nz;
++    const int per = (n + ZS_S_SPLIT - 1) / ZS_S_SPLIT;
++    const int i0 = s * per, i1 = min(i0 + per, n);
++    float acc[ZS_NSUB];
++    #pragma unroll
++    for (int t = 0; t < ZS_NSUB; t++) {
++        acc[t] = 0.0f;
++    }
++    for (int i = i0; i < i1; i++) {
++        const int k = idx[i];
++        const int b = k >> 5;
++        const block_q8_1 * xb = q8 + b;
++        const float av = (float) xb->qs[k & 31] * __half2float(xb->ds.x); // quantized input value
++        #pragma unroll
++        for (int t = 0; t < ZS_NSUB; t++) {
++            const int m = m0 + t*256 + tid;
++            const int q = V[(size_t) k * M + m];
++            const float d = __half2float(*(const __half *) (S + (size_t) b * M + m)); // original block scale
++            acc[t] += (float) q * d * av;
++        }
++    }
++    #pragma unroll
++    for (int t = 0; t < ZS_NSUB; t++) {
++        partials[((size_t) (r * ZS_S_SPLIT + s)) * ZS_RROW + t*256 + tid] = acc[t];
++    }
++}
++
++// stage 2 (deterministic, Z1-revised chunk 3): one block per 256-row tile reduces ALL
++// ZS_S_SPLIT slices in fixed ascending order and writes out[m] directly - no atomicAdd
++// (run-to-run deterministic) and no memset needed (every out[m] is written exactly once).
++// Blocks never cross a ZS_RROW boundary (ZS_RROW = 4*256), so r is uniform within a block.
++__global__ void zeroskip_stage2(const float * __restrict__ P, float * __restrict__ out, int M) {
++    const int m = blockIdx.x * 256 + threadIdx.x;
++    if (m >= M) {
++        return;
++    }
++    const int r = m / ZS_RROW;
++    const int off = m % ZS_RROW;
++    float acc = 0.0f;
++    for (int s = 0; s < ZS_S_SPLIT; s++) { // fixed ascending order - deterministic
++        acc += P[((size_t) (r * ZS_S_SPLIT + s)) * ZS_RROW + off];
++    }
++    out[m] = acc;
++}
++
++static bool ggml_cuda_zeroskip_down_supported(const ggml_tensor * op) {
++    const ggml_tensor * V = op->src[0];
++    const ggml_tensor * S = op->src[1];
++    const ggml_tensor * x = op->src[2];
++    if (V == nullptr || S == nullptr || x == nullptr) {
++        return false;
++    }
++    const int64_t M = V->ne[0], K = V->ne[1];
++    return V->type == GGML_TYPE_I8 && ggml_is_contiguous(V) &&
++        S->type == GGML_TYPE_F16 && ggml_is_contiguous(S) &&
++        (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && ggml_is_contiguous(x) &&
++        op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
++        M % ZS_RROW == 0 && M <= ZS_MAX_M && M % 256 == 0 &&
++        K % 32 == 0 && K <= ZS_MAX_K &&
++        S->ne[0] == M && S->ne[1] == K / 32 &&
++        x->ne[0] == K && x->ne[1] >= 1 && x->ne[2]*x->ne[3] == 1 &&
++        op->ne[0] == M && op->ne[1] == x->ne[1] && op->ne[2]*op->ne[3] == 1;
++}
++
++void ggml_cuda_zeroskip_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * V = dst->src[0];
++    const ggml_tensor * S = dst->src[1];
++    const ggml_tensor * x = dst->src[2];
++    const int M = (int) V->ne[0], K = (int) V->ne[1];
++    const int n_tokens = (int) x->ne[1];
++
++    char * ws = (char *) ctx.zeroskip_workspace();
++    block_q8_1 * q8     = (block_q8_1 *) ws;                              // (K/32) blocks per token
++    int32_t * idx       = (int32_t *) (ws + (size_t) (ZS_MAX_K/32)*sizeof(block_q8_1));
++    int32_t * n_nz      = idx + ZS_MAX_K;
++    float * partials    = (float *) (n_nz + 1);
++
++    cudaStream_t stream = ctx.stream();
++    const int nr = M / ZS_RROW;
++    const int64_t K_padded = GGML_PAD(K, MATRIX_ROW_PADDING);
++    for (int t = 0; t < n_tokens; t++) {
++        const char * xt = (const char *) x->data + (size_t) t*x->nb[1];
++        float * out_t = (float *) ((char *) dst->data + (size_t) t*dst->nb[1]);
++        // the engine's own quantizer: bit-identical input form to the native MMVQ path
++        quantize_row_q8_1_cuda(xt, x->type, q8, K, 0, 0, 0, K_padded, 1, 1, 1, stream);
++        zeroskip_index<<<1, 256, 0, stream>>>(q8, idx, n_nz, K);
++        zeroskip_stage1<<<nr * ZS_S_SPLIT, 256, 0, stream>>>(
++            (const int8_t *) V->data, (const uint16_t *) S->data, q8, idx, n_nz, partials, K, M);
++        zeroskip_stage2<<< (M + 255)/256, 256, 0, stream>>>(partials, out_t, M);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ struct ggml_cuda_internal_op {
+     const char * id;
+     bool (*supported)(const ggml_tensor * op);
+@@ -1346,6 +1512,7 @@
+     { "ggml_internal_fitq_decode",  ggml_cuda_fitq_decode_supported,           ggml_cuda_fitq_decode           },
+     { "ggml_internal_fitq_rows",    ggml_cuda_fitq_rows_supported,             ggml_cuda_fitq_rows             },
+     { "ggml_internal_nemochonk_preselect", ggml_cuda_nemochonk_preselect_supported, ggml_cuda_nemochonk_preselect },
++    { "ggml_internal_zeroskip_down",      ggml_cuda_zeroskip_down_supported,      ggml_cuda_zeroskip_down      },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
+
+diff -ruN /tmp/split3/F-tree/src/llama-graph.cpp /tmp/split3/FZ-tree/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2046,6 +2046,56 @@
+     return res;
+ }
+ 
++// Z1-revised chunk 2 (tools/ZEROSKIP-DESIGN.md): zero-skip down gemv on the exact column-layout
++// copy (env-gated LLAMA_ZEROSKIP=1, inert by default). Only the wired matrix set
++// (LLAMA_ZEROSKIP_WIRED_NAMES, strategy (c): zero rate >= 60%) with an existing copy, plain
++// Q8_0 (no fold, no LoRA, no scales) and a decode-shaped input (n_tokens <= 4, mirroring the
++// preselect guard) are wired; prefill and everything else keep the original row-major gemm in
++// build_lora_mm. The op reads the input in exactly the form the native path uses (it quantizes
++// with the engine's own quantizer - ggml-cuda/internal-ops.cu, see
++// gpu-window/z0-graph/mulmat-mechanism.md). With LLAMA_ZEROSKIP_CHECK=1 the original-path gemm
++// is also built beside the op on the same input (named "zs_full_<tensor>", added to the graph)
++// for the host comparison in common.cpp; the op output is named "zs_out_<tensor>".
++ggml_tensor * llm_graph_context::build_zeroskip_down(
++          ggml_tensor * w,
++          ggml_tensor * cur) const {
++    if (model.arch != LLM_ARCH_NEMOCHONK || w == nullptr || cur == nullptr) {
++        return nullptr;
++    }
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_ZEROSKIP");
++        return e != nullptr && strcmp(e, "1") == 0;
++    }();
++    if (!on) {
++        return nullptr;
++    }
++    const auto it = model.zeroskip_copies.find(w->name);
++    if (it == model.zeroskip_copies.end()) {
++        return nullptr; // no copy for this matrix (not in the wired set, or not Q8_0 at load)
++    }
++    if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != cur->ne[0] || ggml_n_dims(cur) > 2 ||
++            (cur->type != GGML_TYPE_F32 && cur->type != GGML_TYPE_BF16) ||
++            !ggml_is_contiguous(cur) || cur->ne[1] < 1 || cur->ne[1] > 4 ||
++            get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr ||
++            build_hadamard_input(w, cur) != cur ||  // a folded weight reads a transformed input
++            std::any_of(loras->begin(), loras->end(), [&](const auto & lora) { return lora.first->get_weight(w) != nullptr; })) {
++        return nullptr;
++    }
++    const int64_t M = w->ne[1], n_tokens = cur->ne[1];
++    ggml_tensor * args[3] = { it->second.first, it->second.second, cur };
++    ggml_tensor * zs = ggml_custom_4d(ctx0, GGML_TYPE_F32, M, n_tokens, 1, 1, args, 3, nullptr, 1,
++                                      (void *) "ggml_internal_zeroskip_down");
++    prec_policy.apply(zs, w); // same treatment as the native path's result
++    cb(zs, format("zs_out_%s", w->name).c_str(), -1);
++    if (getenv("LLAMA_ZEROSKIP_CHECK") != nullptr) {
++        // check mode: also build the original-path gemm on the same input beside the op
++        ggml_tensor * full = ggml_mul_mat_ext(ctx0, w, cur, nullptr, nullptr);
++        cb(full, format("zs_full_%s", w->name).c_str(), -1);
++        ggml_build_forward_expand(gf, full);
++    }
++    return zs;
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
+@@ -2053,6 +2103,12 @@
+         return part;
+     }
+ 
++    // Z1-revised chunk 2: zero-skip down gemv on the column-layout copy (decode only; prefill
++    // and fallback keep the original row-major gemm below)
++    if (ggml_tensor * zs = build_zeroskip_down(w, cur)) {
++        return zs;
++    }
++
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+
+diff -ruN /tmp/split3/F-tree/src/llama-graph.h /tmp/split3/FZ-tree/src/llama-graph.h
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1353,6 +1353,13 @@
+               ggml_tensor * w,
+               ggml_tensor * cur) const;
+ 
++    // Z1-revised chunk 2: the zero-skip down gemv on the exact column-layout copy (env-gated
++    // LLAMA_ZEROSKIP=1, wired matrix set LLAMA_ZEROSKIP_WIRED_NAMES, decode-shaped input).
++    // nullptr if any guard does not hold (the caller then uses the original row-major gemm).
++    ggml_tensor * build_zeroskip_down(
++              ggml_tensor * w,
++              ggml_tensor * cur) const;
++
+     // do mat_mul_id, while optionally apply lora and the weight scale
+     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
+     ggml_tensor * build_lora_mm_id(
+
+diff -ruN /tmp/split3/F-tree/src/llama-model.cpp /tmp/split3/FZ-tree/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -44,6 +44,28 @@
+ #include <string>
+ #include <vector>
+ 
++// Z1-revised chunk 2: the wired zero-skip matrix set (strategy (c), zero rate >= 60% from the
++// Z0 activation dumps; recomputed from gpu-window/z0/ and matching
++// gpu-window/z0-vram/strategy-table.md). ONE readable list shared by the load-time builder
++// below and the graph wiring (build_zeroskip_down in llama-graph.cpp) - switching strategies
++// (e.g. strategy (a): all 32 matrices, with a reduced --moe-cache-mib) is a one-line change here.
++const char * const LLAMA_ZEROSKIP_WIRED_NAMES[] = {
++    "blk.0.ffn_down.weight",       // dense, zero rate 69.8%
++    "blk.1.ffn_down.weight",       // dense, 86.3%
++    "blk.38.ffn_down.weight",      // dense, 79.9%  (blk.39 is 57.6% - below the 60% threshold)
++    "blk.3.ffn_down_shexp.weight", // shared, 84.8%
++    "blk.4.ffn_down_shexp.weight", // shared, 74.6%
++    "blk.5.ffn_down_shexp.weight", // shared, 68.9%
++    "blk.7.ffn_down_shexp.weight", // shared, 76.9%
++    "blk.8.ffn_down_shexp.weight", // shared, 69.0%
++    "blk.10.ffn_down_shexp.weight",// shared, 64.9%
++    "blk.33.ffn_down_shexp.weight",// shared, 61.4%
++    "blk.34.ffn_down_shexp.weight",// shared, 70.7%
++    "blk.36.ffn_down_shexp.weight",// shared, 61.4%
++    "blk.37.ffn_down_shexp.weight",// shared, 73.9%
++};
++const size_t LLAMA_ZEROSKIP_N_WIRED = sizeof(LLAMA_ZEROSKIP_WIRED_NAMES)/sizeof(LLAMA_ZEROSKIP_WIRED_NAMES[0]);
++
+ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
+     switch (arch) {
+         case LLM_ARCH_CLIP:
+@@ -2231,6 +2253,7 @@
+ 
+     load_tensors_hadamard();
+     load_tensors_preselect();
++    load_tensors_zeroskip();
+ 
+     return true;
+ }
+@@ -2889,6 +2912,203 @@
+     }
+ }
+ 
++// Z1-revised (tools/ZEROSKIP-DESIGN.md section 1): env-gated LLAMA_ZEROSKIP=1 load-time
++// builder for the exact column-major copies of the dense/shared down matrices. For each
++// blk.N.ffn_down.weight (dense) and blk.N.ffn_down_shexp.weight (shared) that is Q8_0, pull
++// the raw bytes to host and reorder them into the exact column layout proven in
++// tools/preselect-bench/zeroskip_exact_bench.cpp (verbatim port of its host builder):
++//   values_col[k*M + m] int8  = original quantized value of input column k, output row m
++//   scales_col[b*M + m] fp16  = ORIGINAL block-scale bits of block-column b = k/32, row m
++//                               (verbatim bit copy - no numeric conversion, no re-quantization)
++// total = K*M + (K/32)*M*2 bytes == original Q8_0 size exactly: pure reordering, zero storage
++// overhead, bit-exact weights (the bench proved 0 dequantized diffs on both matrix shapes).
++// The copies are stored as new tensors alongside the originals - the originals stay
++// (prefill/fallback and the not-yet-wired graph keep using them; the graph wiring is a
++// later chunk). Routed MoE *_exps matrices are out of scope (the expert cache pages them).
++// A non-Q8_0 in-scope matrix (e.g. an FITQ fixed-weights config) is skipped with a warning:
++// FITQ composition is deferred per the design (re-blocking problem). Self-verifying by
++// construction: each copy is built from the very weight the model runs.
++void llama_model_base::load_tensors_zeroskip() {
++    const char * on = getenv("LLAMA_ZEROSKIP");
++    if (on == nullptr || strcmp(on, "1") != 0) {
++        return;
++    }
++    // a draft instance shares the main model's tensors; only the main model owns the copies
++    if (params.model_main != nullptr) {
++        return;
++    }
++    if (arch != LLM_ARCH_NEMOCHONK) {
++        return;
++    }
++
++    struct zeroskip_entry {
++        const ggml_tensor * w;
++        std::string name;
++        int64_t K, M;   // K = ne[0] (input columns), M = ne[1] (output rows)
++        bool shared;
++    };
++    std::vector<zeroskip_entry> entries;
++    size_t n_dense = 0, n_shared = 0;
++    const int n_layer = (int) hparams.n_layer();
++    for (int i = 0; i < n_layer; i++) {
++        for (const char * suffix : { "ffn_down", "ffn_down_shexp" }) {
++            const std::string name = format("blk.%d.%s.weight", i, suffix);
++            const ggml_tensor * w = get_tensor(name.c_str());
++            if (w == nullptr) {
++                continue;
++            }
++            // Z1-revised chunk 2: build copies only for the wired matrix set (the shared
++            // LLAMA_ZEROSKIP_WIRED_NAMES list) - strategy (c) keeps the VRAM at +242 MiB so
++            // preselect coexists; strategy (a) (all 32) is a one-line list change plus a
++            // reduced --moe-cache-mib
++            const bool wired = std::any_of(LLAMA_ZEROSKIP_WIRED_NAMES,
++                    LLAMA_ZEROSKIP_WIRED_NAMES + LLAMA_ZEROSKIP_N_WIRED,
++                    [&](const char * n) { return name == n; });
++            if (!wired) {
++                continue;
++            }
++            if (w->type != GGML_TYPE_Q8_0 || w->buffer == nullptr) {
++                LLAMA_LOG_WARN("zeroskip: skipping %s (%s) - the exact column layout needs Q8_0 "
++                        "raw bytes; FITQ composition is deferred\n",
++                        name.c_str(), ggml_type_name(w->type));
++                continue;
++            }
++            const bool shared = strcmp(suffix, "ffn_down_shexp") == 0;
++            entries.push_back({ w, name, w->ne[0], w->ne[1], shared });
++            if (shared) n_shared++; else n_dense++;
++        }
++    }
++    if (entries.empty()) {
++        return;
++    }
++
++    // build all column-layout copies on host (single-threaded; the matrices are independent)
++    std::vector<std::vector<uint8_t>> vals, scals;
++    vals.reserve(entries.size());
++    scals.reserve(entries.size());
++    double dense_seconds = 0.0, shared_seconds = 0.0;
++    size_t dense_bytes = 0, shared_bytes = 0;
++    for (const auto & e : entries) {
++        const int64_t K = e.K, M = e.M;
++        const size_t w_bytes = ggml_nbytes(e.w);
++        if (K % 32 != 0 || w_bytes != (size_t) (K / 32) * M * 34) {
++            throw std::runtime_error(format("zeroskip: unexpected Q8_0 geometry for %s: K=%lld M=%lld bytes=%zu",
++                    e.name.c_str(), (long long) K, (long long) M, w_bytes));
++        }
++        const int64_t t0 = ggml_time_us();
++        std::vector<uint8_t> w(w_bytes);
++        ggml_backend_tensor_get(e.w, w.data(), 0, w_bytes);
++        std::vector<uint8_t> V((size_t) K * M);
++        std::vector<uint8_t> S((size_t) (K / 32) * M * 2);
++        // exact port of the bench builder (zeroskip_exact_bench.cpp): this fork's block_q8_0
++        // is scale-first {ggml_half d; int8_t qs[32]} (34 B/block), a row's blocks contiguous
++        for (int64_t m = 0; m < M; m++) {
++            for (int64_t blk = 0; blk < K / 32; blk++) {
++                const uint8_t * b = w.data() + ((size_t) m * (K / 32) + blk) * 34;
++                uint16_t h;
++                memcpy(&h, b, 2);
++                memcpy(S.data() + ((size_t) blk * M + m) * 2, &h, 2);   // original scale bits, verbatim
++                const int8_t * qs = (const int8_t *) (b + 2);
++                for (int j = 0; j < 32; j++) {
++                    const int64_t k = blk * 32 + j;
++                    V[(size_t) k * M + m] = (uint8_t) qs[j];           // original quant value, verbatim
++                }
++            }
++        }
++        const double secs = (double) (ggml_time_us() - t0) / 1e6;
++        if (e.shared) { shared_seconds += secs; shared_bytes += V.size() + S.size(); }
++        else          { dense_seconds += secs;  dense_bytes  += V.size() + S.size(); }
++        vals.emplace_back(std::move(V));
++        scals.emplace_back(std::move(S));
++    }
++
++    // debug hook (env-gated, inert by default): dump the built column-layout files for
++    // byte-identity checks against the bench builder's output (measurement code)
++    if (const char * dump = getenv("LLAMA_ZEROSKIP_DUMP_DIR")) {
++        for (size_t i = 0; i < entries.size(); i++) {
++            const auto write_file = [&](const char * tag, const std::vector<uint8_t> & data) {
++                const std::string path = std::string(dump) + "/" + entries[i].name + "." + tag;
++                std::ofstream f(path, std::ios::binary);
++                if (!f) {
++                    throw std::runtime_error(format("zeroskip: cannot write %s", path.c_str()));
++                }
++                f.write(reinterpret_cast<const char *>(data.data()), (std::streamsize) data.size());
++            };
++            write_file("values_col.bin", vals[i]);
++            write_file("scales_col.bin", scals[i]);
++        }
++        LLAMA_LOG_WARN("zeroskip: dumped built column-layout copies to %s\n", dump);
++    }
++
++    // create + upload the copy tensors, grouped by the original weights' buffer type
++    // (all in-scope matrices share one buft in practice; the grouping keeps it correct if
++    // a config places them differently). The copies land where the originals live.
++    std::map<ggml_backend_buffer_type_t, std::vector<size_t>> by_buft;
++    for (size_t i = 0; i < entries.size(); i++) {
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(entries[i].w->buffer);
++        // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
++        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                buft = ggml_backend_dev_buffer_type(dev);
++            }
++        }
++        by_buft[buft].push_back(i);
++    }
++
++    for (auto & [buft, idxs] : by_buft) {
++        ggml_init_params gp = {
++            /*.mem_size   =*/ ggml_tensor_overhead() * idxs.size() * 2,
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr ctx { ggml_init(gp) };
++        if (!ctx) {
++            throw std::runtime_error("zeroskip: failed to create context");
++        }
++        std::vector<ggml_tensor *> vt, st;
++        vt.reserve(idxs.size());
++        st.reserve(idxs.size());
++        for (size_t i : idxs) {
++            const auto & e = entries[i];
++            ggml_tensor * v = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8,  e.M, e.K);
++            ggml_tensor * s = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, e.M, e.K / 32);
++            const std::string vname = format("zeroskip.%s.values", e.name.c_str());
++            const std::string sname = format("zeroskip.%s.scales", e.name.c_str());
++            ggml_set_name(v, vname.c_str());
++            ggml_set_name(s, sname.c_str());
++            vt.push_back(v);
++            st.push_back(s);
++        }
++        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
++        if (!buffer) {
++            // not enough headroom for the copies: keep the originals (no functional change -
++            // the graph does not use the copies yet) and say so loudly
++            LLAMA_LOG_WARN("zeroskip: unable to allocate %s buffer for the column-layout copies "
++                    "(%zu matrices) - skipping them, originals kept\n",
++                    ggml_backend_buft_name(buft), idxs.size());
++            continue;
++        }
++        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        for (size_t j = 0; j < idxs.size(); j++) {
++            const size_t i = idxs[j];
++            ggml_backend_tensor_set(vt[j], vals[i].data(), 0, vals[i].size());
++            ggml_backend_tensor_set(st[j], scals[i].data(), 0, scals[i].size());
++            zeroskip_copies[entries[i].name] = { vt[j], st[j] };
++        }
++        std::vector<ggml_backend_buffer_ptr> buffers;
++        buffers.emplace_back(std::move(buffer));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
++        LLAMA_LOG_INFO("zeroskip: uploaded %zu column-layout copies on %s\n",
++                idxs.size(), ggml_backend_buft_name(buft));
++    }
++
++    LLAMA_LOG_INFO("zeroskip: built exact column-layout copies at load from the dense/shared down "
++            "matrices (self-verifying: built from the loaded weights): %zu dense ffn_down in %.1f s "
++            "(%zu MB) + %zu shared ffn_down_shexp in %.1f s (%zu MB); originals kept\n",
++            n_dense, dense_seconds, dense_bytes / (1024 * 1024),
++            n_shared, shared_seconds, shared_bytes / (1024 * 1024));
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+
+diff -ruN /tmp/split3/F-tree/src/llama-model.h /tmp/split3/FZ-tree/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -20,6 +20,15 @@
+ struct llama_model_loader;
+ struct llama_model;
+ 
++// Z1-revised chunk 2: the wired zero-skip matrix set (strategy (c): zero rate >= 60% from the
++// Z0 activation dumps, gpu-window/z0-vram/strategy-table.md; recomputed from the dumps and
++// matching the table). ONE readable list shared by the load-time builder (load_tensors_zeroskip
++// builds column-layout copies only for these matrices) and the graph wiring (build_zeroskip_down
++// in llama-graph.cpp) - switching strategies (e.g. strategy (a): all 32 matrices) is a one-line
++// change here.
++extern const char * const LLAMA_ZEROSKIP_WIRED_NAMES[];
++extern const size_t       LLAMA_ZEROSKIP_N_WIRED;
++
+ // available models
+ enum llm_type {
+     LLM_TYPE_UNKNOWN,
+@@ -868,6 +877,10 @@
+     struct ggml_tensor * preselect_codes  = nullptr;
+     struct ggml_tensor * preselect_scales = nullptr;
+     struct ggml_tensor * preselect_sigma  = nullptr;
++    // Z1-revised: env-gated LLAMA_ZEROSKIP exact column-layout copies of the dense/shared
++    // down matrices (see load_tensors_zeroskip). Keyed by the original tensor name
++    // ("blk.N.ffn_down.weight" / "blk.N.ffn_down_shexp.weight"); value = {values_col, scales_col}.
++    std::unordered_map<std::string, std::pair<struct ggml_tensor *, struct ggml_tensor *>> zeroskip_copies;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+     // NextN/MTP model-level projections
+@@ -1174,6 +1187,10 @@
+     // helper: load the env-gated LLAMA_PRESELECT sidecar copy (codes4/scales4/sigma4 raw files)
+     void load_tensors_preselect();
+ 
++    // helper: build the env-gated LLAMA_ZEROSKIP exact column-layout copies of the
++    // dense/shared down matrices (Z1-revised, tools/ZEROSKIP-DESIGN.md)
++    void load_tensors_zeroskip();
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 

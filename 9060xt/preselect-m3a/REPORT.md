@@ -131,3 +131,138 @@ bandwidth-bound. It pays only on the base Q8_0 output layer (856 MB → 403 MB r
 - The +0.14 ms/tok ON-arm host work outside graph_compute is unidentified.
 - Captain decisions pending at capture time: FITQ-5 default adoption, FITQ-4 task
   spot-checks, upstream contribution (author contact required first).
+
+---
+
+## Update 2026-12-31 (repush preparation — staged for the captain's commit+push; nothing committed or pushed by the preparer)
+
+Based on gpu-window/patches/REPORT-addendum-draft.md, updated with the latest results.
+All facts from gpu-window/LOG.md and the session reports.
+
+### Captain-review fixes (engine chunk) — verified
+
+1. **FIX 1 — check-mode completeness metric**: per-eval count of required rows missing
+   from the candidate list (`preselect-check: ... missing=M`). Verified at Mac-comparable
+   scale: **10,373 positions / 25,685 required rows / 0 missing** over 12 prompts across
+   10+ domains, 0 mismatches, maxdiff 0.0 (gpu-window/completeness-10texts/).
+2. **FIX 2 — margin 7 default**: op margin constant 5.0 -> 7.0 in ggml-cuda internal-ops.cu
+   and the CPU fallback in ggml-cpu/ops.cpp (kept in sync).
+3. **FIX 4 — order-aware sampler gate**: the gate in tools/server/server-context.cpp parses
+   the request's sampler chain and evaluates compatibility in order; the typical_p hole is
+   closed. Curl matrix verified: (a) temp before min_p -> blocked; (b) min_p 0.05 before
+   temp, top_p 1.0 -> allowed; (c) chain omitting min_p with temp 0.8 -> blocked;
+   (d) default chain -> blocked (top_p 0.95); (e) temp 0 -> allowed.
+4. **FIX 3 — overflow marking + full-layer recompute: STRUCTURALLY BLOCKED** (reported with
+   code evidence, not implemented): the KV cache is a ring buffer with no position-granular
+   rollback; server sampling happens in post_decode. Shipping config (4-bit sidecar,
+   margin 7) never overflows in practice (max list 2002, 0 over CAP 4096); the 2-bit copy
+   needs an overflow strategy before it is viable (20/512 lists over CAP 4096 at margin 7).
+
+### Review point 6 — load-time copy build: COMPLETE
+
+`load_tensors_preselect` do_build branch (src/llama-model.cpp) builds the sidecar at load
+for **Q8_0 + fq4 + fq5** output weights (FITQ via the engine's own `ggml_fitq_to_float` +
+per-row `output.scale`, exactly like the offline builders). No sidecar files needed.
+Byte-identity verified against the file-built sidecars (fq5, fq4 and Q8_0 md5s all
+identical — see gpu-window/LOG.md). Build times: Q8_0 7.0 s, fq5 8.9 s, fq4 8.6-8.8 s.
+Smokes: no-DIR CHECK=1 runs mismatches=0 maxdiff=0 missing=0, coherent; DIR paths
+unchanged; unsupported-type error path clean; inert without env vars.
+
+### Review point 7 — branch hygiene: DONE (three-way split, refreshed v4)
+
+The dev tree diff is split into THREE patches (classification + verification in
+gpu-window/patches/SPLIT-NOTES.md):
+- `preselect-m3a.patch` (= gpu-window/patches/preselect-m3a-v4-feature.patch) — 65,780 B,
+  sha256 `cb751880c5a16dbae7ec5632ece1ce56232e027dfc0a80338ff10f2239e7fb87` — the clean
+  engine feature (preselect op, loader incl. load-time build, wiring, M3c gate, check
+  mode, margin 7, workspace). Byte-identical content to the previous v3 feature patch:
+  zero-skip chunk 3 changed only zeroskip-category code.
+- `zeroskip-experiment.patch` (added to this directory) — 40,494 B, sha256
+  `56516aea6dbe262689ff6769560ab8a60d36b881d0a5d6a77660627cbc1c090c` — the zero-skip
+  experiment (load-time copies, kernel + wiring, determinism fix), separate from the
+  feature patch so the captain can decline it.
+- `dev-measurements.patch` — 18,892 B, sha256
+  `fb7f3084d8c9e4f4fbb75fd3f2c3e3bf5fb7404ab0f33ed5b883f8568c41ceca` — **NOT added to
+  this branch** (dev-only per review point 7). The measurement code (ZERO_COUNT, DUMP_*,
+  MOESTATS, NODE_TIMING, PRESELECT_DUMP_DIR, prefetch-prompt-min) lives in this separate
+  workspace patch in gpu-window/patches/.
+
+Verified on fresh reconstruction bases: feature alone applies exit 0 (0 failed hunks);
+combined feature -> zeroskip -> measurement reproduces the dev tree with ZERO content
+differences (only pre-existing .orig artifacts); feature+measurement without zeroskip
+differs from the dev tree ONLY by zeroskip content; -fsyntax-only passes for all changed
+.cpp files in both the feature-only and feature+zeroskip trees. Zeroskip alone fails on
+exactly the 6 known structurally-embedded hunks; measurement alone on exactly the 2 known
+embedded hunks (unchanged from the previous split).
+
+### Zero-skip Z1-revised — chunks 1-3 results
+
+- Chunk 1: load-time exact column-layout copies (bit-identical to the proven bench
+  builder; zero storage overhead; wired set = 13 matrices with zero rate >= 60%).
+- Chunk 2: kernel + graph wiring (decode-only, env-gated, inert by default).
+- Chunk 3: **determinism fix PROVEN** — run-to-run identical FNV-1a hash sequences
+  (3601 lines each, all matching); final interleaved A/B (6 pairs): **mean +0.281 ms/tok,
+  std 0.039, all-positive** — borderline vs the pre-agreed 0.3 ms/tok rule => per the
+  rule, zero-skip is not worth it on this hardware in its current form (~1.1% saving,
+  +251 MiB VRAM, near-tie flips); the captain may weigh ~1.1% against the costs.
+- **Full 8-bit stack measurement** (gpu-window/z0-wire/stack-ab/): plain 38.463 t/s /
+  +preselect 40.181 t/s (+4.27%) / +zeroskip 38.895 t/s (+1.11%) / **BOTH 40.724 t/s
+  (+5.55%, +1.443 ms/tok)**; additivity ratio 1.00 device-time (1.03 wall clock) — the
+  stack adds up; VRAM D +621 MiB leaving only ~30 MiB free (tight but all runs
+  completed coherently); token match vs plain: preselect 9/9 bit-identical, zeroskip
+  0/9 (early deterministic near-tie flips, coherent texts).
+- **Captain-harness task test** (his 310 questions, his harness and scoring, dev native
+  build): the M3c gate **ALLOWED** his exact sampler chain (temp 1.0 / top_k 40 / top_p
+  off / min_p 0.05 — the default chain applies MIN_P before TEMPERATURE and
+  min_p 0.05 >= exp(-3)); 127 common questions, **127/127 bit-identical answers**,
+  +0.0 points, no difference shown (first partial round; his protocol says decide after
+  two complete rounds).
+
+### Draft-head gain discrepancy — RESOLVED
+
+The native cell reproduced the captain's run exactly: **38.98 plain -> 52.75 draft
+(+35.3%)** vs his 38.98 -> 52.25 (+34.0%). Same absolute draft speed (~52-54 t/s native
+vs Docker); the gain % differs because the native plain baseline is ~10-11% slower —
+the baseline/build difference explains essentially all of the +34% vs +16-22% gap.
+Secondary inflation factors (not the gap cause): draft-copy=on +110.5% (copied tokens
+counted as generated), salad prompts +61-74% (verbatim regurgitation, 100% acceptance
+runs). (gpu-window/draft-factors/summary.md.)
+
+### mul_mat precision mechanism — CONFIRMED
+
+The engine's quantized matmul path quantizes the F32 input activation to 8-bit per
+32-block before the dot product (CPU: quantize_row_q8_0; GPU: quantize_row_q8_1_cuda at
+mmvq.cu:1929) — both paths share the input form, so CPU and GPU agree. Full file:line
+citations: gpu-window/z0-graph/mulmat-mechanism.md. Consequence: "bit-exact" claims are
+part-vs-full on the SAME path (valid); vs exact F64 both paths deviate ~1-5% — the
+zero-skip bit-exactness policy is framed accordingly.
+
+### FITQ-negative explanation — corrected per the review
+
+The FITQ arms' measured loss is explained by **file sizes**, not primarily
+"compute-bound" (review point 1): the 4-bit FITQ layer is 403 MB — as large as the
+preselect copy, so nothing is saved and the measured -0.30 ms is the fixed cost of the
+extra layer read; the 5-bit layer is 101 MB larger (+0.07 ms expected, +0.05 measured).
+Consistency note: our preselect-alone measurement (38.463 -> 40.181 t/s, +4.27%) matches
+the captain's M3d native numbers (38.98 -> 40.70, +4.4%).
+
+### Patch inventory (current)
+
+- `preselect-m3a.patch` — 65,780 B, sha256
+  `cb751880c5a16dbae7ec5632ece1ce56232e027dfc0a80338ff10f2239e7fb87`
+- `zeroskip-experiment.patch` — 40,494 B, sha256
+  `56516aea6dbe262689ff6769560ab8a60d36b881d0a5d6a77660627cbc1c090c`
+- (workspace only, NOT in this branch) `dev-measurements.patch` — 18,892 B, sha256
+  `fb7f3084d8c9e4f4fbb75fd3f2c3e3bf5fb7404ab0f33ed5b883f8568c41ceca`
+- Full classification + verification: gpu-window/patches/SPLIT-NOTES.md; raw session
+  record: this directory's LOG.md (= gpu-window/LOG.md).
+
+### Open items for the captain
+
+- FIX 3 (overflow marking + full-layer recompute) remains structurally blocked (KV ring
+  buffer); the 2-bit copy needs an overflow strategy before it is viable.
+- Zero-skip: implemented and measured (chunks 1-3 + full stack); per the pre-agreed rule
+  the saving (~+0.28 ms/tok alone, +5.55% stacked) is borderline — captain decision on
+  whether to keep the experiment patch or decline it.
+- This update is staged for the captain's commit+push; the preparer committed and pushed
+  nothing.
