@@ -1720,3 +1720,106 @@ dev-measurements.patch deliberately NOT added to the branch (dev-only per review
 git status --short shows ONLY the 5 intended 9060xt/preselect-m3a/ entries staged; HEAD
 unchanged (4c7b69d) — nothing committed, nothing pushed; awaiting the captain's commit+push.
 Dev tree read-only throughout; repo working tree otherwise untouched.
+
+## REPUSHED (captain-authorized 'repush', 2026-12-31)
+- Commit f4bfb4e on branch preselect-m3a pushed to origin (git@github.com:pavelpenev/reveries.git):
+  4c7b69d..f4bfb4e. Branch content under 9060xt/preselect-m3a/ now: preselect-m3a.patch
+  (v4 feature, sha cb751880... byte-identical to v3 - chunk 3 touched only zeroskip code),
+  zeroskip-experiment.patch (sha 56516aea..., includes chunk-3 determinism fix + zs_hash),
+  REPORT.md with 'Update 2026-12-31' addendum (fixes, load-time build all types, zero-skip
+  chunks 1-3, stack +5.55% additivity 1.00, harness 127/127 bit-identical, draft-factors,
+  mul_mat mechanism, FITQ file-sizes correction), ZEROSKIP-DESIGN.md, refreshed LOG.md and
+  B5-M3-INTEGRATION.md. dev-measurements.patch deliberately NOT on the branch (dev-only).
+- All pre-push verifications passed (feature alone exit 0; combined == dev tree zero content
+  differences; feature-only full build exit 0 with 32/32 bit-exact smoke). Working tree clean.
+
+=== Draft-prefill investigation (captain: why does the MTP draft head kill prefill?) ===
+No engine changes. Dev native build + Docker reveries:main-0896688 (indicative). Prefill-only
+payloads (n_predict=1, temp 0, uniq2-8k ~5.4k tok and uniq2-32k ~21.6k tok prompts), 6 cells,
+LLAMA_NODE_TIMING=1, pinned io-engine config. Results in gpu-window/draft-prefill/.
+PREFILL t/s (median per token group): A plain 1134-1174 (5.4k) / 1326-1373 (17k); B draft
+copy=off 998-1028 / 1106-1141 = **-14.6% mean drop (12.1-16.9%)**; C draft copy=on 942-978 /
+1018-1047 = -20.2%; D draft-vocab=off, E draft-pass=off, F draft-depth=off all ≈ B (-14.7%) —
+NO mitigation option changes prefill (they are decode-side); draft-copy=on makes prefill WORSE.
+Per-token added cost: +0.121 ms/tok at 5.4k tokens, +0.15 ms/tok at 17k.
+DECOMPOSITION: (a) draft GGUF = 3.53 GB, 29 tensors — a FULL extra layer blk.40 (512 mxfp4
+experts) + full-vocab token_embd/output.weight (855 MB each) + nextn projections; (b) log
+evidence: both contexts evaluate — the draft context runs 137 tiny evals (129-node graph,
+~15.5 ms dev each, 512-token ubatches per --spec-draft-n-ubatch) = the draft re-evaluates the
+ENTIRE prompt during prefill (~0.03 ms/tok, ~25% of the added cost); the main context's prompt
+eval lines (6 per log) cover only the main model; (c) nodetiming: the MAIN prefill ubatches get
+SLOWER on device with the draft active (dev_ms 2425 -> 2772, +14.3%; graph nodes 5157 -> 6599);
+(d) code: build_mtp nemochonk.cpp:338-362 (draft's one-layer graph), res->t_h_nextn =
+nemochonk.cpp:247 read out at llama-context.cpp:2592-2598, draft process() at
+speculative.cpp:2225+ pairs every prompt token with the target's nextn hidden row and runs
+llama_process(ctx_dft, DECODE) — the draft evaluates every prompt token; (e) memory: io-engine
+log diff A vs B — prefetch-prompt degrades "two layers at a time" -> "one layer at a time",
+compute buffer while writing 4602 -> 2977 MiB, cache-ram 1654 -> 1210 MiB, RAM warning
+"experts and KV cache take 44.9 GiB vs 41.8 GiB free" — the draft's +3.5 GB (mostly RAM)
+over-subscribes memory and the io-engine's candidate selection (io-engine.cpp choose_gpu)
+falls back to the conservative plan, slowing the MAIN prefill (~75% of the drop).
+Docker same-config check (B4 string both cells, 8k-class): plain 1079-1123 -> draft 1010-1046
+t/s = -6.7% — smaller than native; the previously known 25-30% drop compared DIFFERENT
+io-engine configs (B3s plain string vs B4 draft string) and is partly a config artifact.
+MITIGATIONS: none recover prefill — draft-vocab/pass/depth off all measure ≈ B (-14.7%);
+draft-copy=on is worse (-20.2%). Recovery levers are machine-level (free RAM so the io-engine
+keeps two-layers prefetch) or an engine change (lazy draft prefill — not present; the draft
+must build its own KV for the prompt, inherent to MTP).
+Repo working tree untouched (git status clean); no servers or docker containers left running.
+
+=== Draft-prefill FIX attempt (captain: fix the draft prefill degradation) ===
+Both fix directions blocked with code evidence; no fix landed (unsafe change reverted).
+DIRECTION A (draft prompt-pass batching, ~25% share): BLOCKED at API level — llama_process
+(src/llama-context.cpp:6131-6137) supports only ENCODE and DECODE; there is NO PREFILL
+process type in this fork, so the draft's prompt ingestion must be DECODE-type. The draft
+already ingests batched (whole ubatch per llama_process call; internal splitting at the
+draft context's n_ubatch). The effective lever is the existing --spec-draft-n-ubatch
+(arg.cpp:4334-4340; default = main --n-ubatch): the investigation's 512 was an explicit
+override (B4's choice). Measured (ubatch test, gpu-window/draft-prefill/ubatch-test.txt):
+ub512 -> 147 draft evals x 15.3 ms dev (2249 ms total); ub4096 (the default behavior) ->
+25 evals x 63.4 ms (1585 ms) — the draft's own pass is ~30% cheaper per token with
+default-sized ubatches. No code change for A (changing the draft's batching default would
+alter decode batching numerics; the default path is already the batched one).
+DIRECTION B (memory/planner, ~75% share): env-gated fix IMPLEMENTED and BUILT (exit 0) but
+PROVED UNSAFE and REVERTED — with LLAMA_IO_PLAN_IGNORE_DRAFT=1 (skip the draft context's
+footprint in the planner's measure(), common/io-engine.cpp ~1707-1722), the draft model
+FAILS to load: "error loading model: unable to allocate ROCm0 buffer" / "failed to load
+draft model" (cells B1-draft-pin and DEC1-pin, 4 attempts each, all failed; server exits).
+The planner's draft accounting is load-bearing and consistent with runtime: the plan-time
+draft context (io-engine.cpp:1713, n_ctx = main's n_ctx) matches the runtime draft context
+(speculative.cpp:3595/3614, n_ctx = target's n_ctx, model = the loaded draft model).
+The degradation is a genuine memory constraint (draft +3.5 GB mostly RAM; RAM
+over-subscription warning 44.9 GiB needed vs 41.2-41.8 GiB free; the planner trades
+prefetch mode two-layers -> one-layer, compute buffer lent 4602 -> 2977 MiB, to keep the
+cache viable) — not a planning bug. Forcing two-layers despite the over-subscription would
+risk the same runtime failure. Change reverted; rebuild exit 0; dev tree clean.
+VERIFICATION DATA (before-equivalent, new binary, pinned config, gpu-window/draft-prefill/):
+P0-plain prefill 8k-class 1131-1173 / 32k-class 1325-1372 t/s (matches investigation A);
+B0-draft-noenv 8k-class 991-1028 / 32k-class 1101-1171 t/s (reproduces investigation B,
+-14.6% baseline confirmed); P0b-plain-env (env set, no draft) 1054-1089 t/s — within
+run-to-run noise of P0 (env inert without a draft by construction: the guarded block
+requires s.draft); DEC0-noenv decode tg 45.9-53.6 t/s. B1/DEC1 (env set): all attempts
+failed — draft model load failure (unsafe fix, proven). Machine note: host hit memory
+pressure during this chunk (swap full, 13.9 GiB shmem); several server starts were
+OOM-killed; gates (MemAvailable > 49 GiB) and retries used. One 32k-class payload
+(prefill-32k-c.json, unchanged since 13:46) tokenized to 16966 tokens during the
+investigation but 22470 in the ubatch test — unexplained payload anomaly, reported for
+transparency. Repo working tree untouched (git status clean); no servers left running.
+
+## RAM investigation (read-only, 2026-12-31) — draft-prefill degradation root cause
+Report: gpu-window/draft-prefill/ram-investigation.md. Findings: (1) io-engine planner reads **MemAvailable, not MemFree** (io-engine.cpp:1928 -> llama-moe-cache.cpp:5372 -> :665-690 parses /proc/meminfo "MemAvailable:"; cgroup walk at :692-725 finds no limit on our cgroup) — the naive-MemFree/page-cache hypothesis is REFUTED; page cache (15.6 GiB) is already credited. (2) The real tax is **tmpfs Shmem**: /tmp is a 40G tmpfs holding 18.6 GiB of scratch (ours 9.52 GiB, other agent sessions ~6.9 GiB, misc ~2.5 GiB); Shmem resident 12.93 GiB is unreclaimable and NOT credited in MemAvailable; swap is 100% full (~5.7 GiB of /tmp swapped out). (3) Real processes only ~9.5 GiB RSS (vibe agent-platform apps; NO leftover llama-server/drivers from our sessions). (4) Opportunity: deleting OUR /tmp scratch (~9.5 GiB) raises MemAvailable 50.1 -> ~59.6 GiB, which clears the planner's RAM warning (experts need 44.9 GiB vs ~41.9 free) and restores the two-layers prefetch plan + 4602 MiB compute buffer with draft loaded — targeting the ~75% memory-driven share of the -14.6% prefill drop. RECOMMENDATION (not executed, inspection only): captain to delete our /tmp scratch (keep /tmp/delta-net.patch), coordinate with other sessions' ~6.9 GiB, and move future scratch off tmpfs. No caches dropped, no processes killed, no sysctl changes.
+
+## Draft-prefill verification AFTER RAM cleanup (2026-12-31) — verdict: NOT FIXED, degradation unchanged
+Report: gpu-window/draft-prefill/after-cleanup/summary.md. Method: same payloads (reconstructed byte-exact from saved investigation responses after the cleanup deleted /tmp/bench-payloads), same pinned io-engine config as dp-verify.sh, dev native build. Results: P0 plain unchanged (8k med 1158.2, 32k med 1328.6 t/s); B0 draft UNCHANGED (8k med 1012.3 = -12.6%, 32k med 1107.6 = -16.6%; before: -12.7%/-17.0%); DEC decode unchanged (tg med 52.4 vs 54.9 t/s). Plan evidence (-lv 5): host-RAM prediction CONFIRMED at plan level (RAM 61559 MiB available, free-for-experts 51699 > 45696; over-subscription warning gone; cache-ram 4407 fits) BUT the plan is still one-layer + 2977 MiB compute buffer. ROOT CAUSE: the binding constraint is GPU memory, not host RAM — the draft's VRAM footprint (+1716 MiB model 4379->6095, +76 MiB context) makes two-layers + the pinned 5807 MiB expert cache need room 4193 MiB < 5807 (does not fit, -1614 MiB), while one-layer + full cache fits by 14 MiB (room 5821); the planner's keep-cache-first candidate order (io-engine.cpp choose_gpu) accepts one-layer and short-circuits the cache-lowering path. Plain cell (model 4379) has room 6152 >= 5807 so two-layers wins there. Nodetiming unchanged: main prefill ubatches plain 5157 nodes/dev_ms~2790 vs draft 6599/dev_ms~3265 (+17%). The ram-investigation prediction (two-layers restored) was wrong about the outcome: its RAM arithmetic was right but a second GPU-side constraint was already binding. RECOMMENDATION to captain: config test with --moe-cache-mib <= ~4190 (room for two-layers in the draft cell) or an engine change letting the planner trade cache for prefetch mode; the ~25% draft-own-prompt-pass share remains regardless. No engine changes made; repo clean.
+
+## Draft-prefill fix attempt 2 (2026-12-31): moe-cache sweep + nextn node mechanism — report gpu-window/draft-prefill/fix2/summary.md
+TASK A sweep (draft cell, pinned config, after-cleanup payloads): 5807/5207/4608 = one-layer (2977 MiB lent), prefill 8k med ~1009-1014 / 32k ~1108-1109, miss 0.350-0.373; **4096 and 3584 = TWO-LAYERS restored** (4605 MiB lent), prefill 8k med 1069.5/1068.6 (+5.5%), 32k med 1205.8/1205.3 (+8.8%), drop vs plain shrinks to -7.6%/-9.3% (from -12.6%/-16.6%), tg unchanged within noise, miss 0.364/0.372. Threshold matches GPU-room math (room ~4193 MiB; 4608 no fit, 4096 fits by ~97 MiB). Device time at constant 6599 nodes: 3178 ms (one-layer) -> 2862 ms (two-layers) vs plain 2731 ms — the plan, not node count, drives the speed. RECOMMENDATION: --moe-cache-mib 4096 (largest cache that fits two-layers; below 4096 no prefill gain, only miss-rate cost). TASK B: with draft attached, ctx_other stays nullptr for nemochonk (llama-context.cpp:288-333) -> is_mem_shared=false -> unmasked nextn extraction: main model produces nextn hidden states for EVERY prompt token (llama-context.cpp:3062-3076 n_rows=ubatch.n_tokens, :3214-3218 buffer sized by tokens; nemochonk.cpp:243-249 crop_after_nextn path) and the draft catch-up consumes EVERY token's row shifted by one (speculative.cpp:2283-2310) to build the draft KV — 'only the last token matters' is REFUTED. The +1442 nodes are draft-attachment-driven (unmasked all-rows capture), NOT plan-driven (sweep: ~6550 nodes at both one-layer and two-layers plans vs ~5100-5400 plain) and do not cause the slowdown. Skipping nextn for all but the last token is impossible without breaking the draft's prompt pass; the remaining -7.6%/-9.3% is the code-level draft-own-prompt-pass share (~25%), previously found API-blocked. No engine changes; repo clean.
+
+## is_mem_shared scratch experiment for nemochoonk draft-mtp (2026-12-31) — verdict: ARCHITECTURALLY INCOMPATIBLE
+Report: gpu-window/draft-prefill/memshare/ (summary.md, why-excluded.md, build.log, smoke+measure logs). Scratch: /tmp/memshare-src (dev src copy + 5-line non-throwing ctx_other copy for LLM_ARCH_NEMOCHONK in llama-context.cpp) built fresh in /tmp/memshare-build (exit 0, same flags as reveries-dev.sh). Change TOOK EFFECT: 1106 'non-consecutive token position' warnings (0 in all dev logs), draft catch-up evals (129-node, 12-14 ms dev) absent, only tiny 139-node decode-type evals. Results: prefill no consistent win (scratch@5807 med 989.6 vs dev 1012.3 = -2.3%; @4096 b/c +0.7-5.8% but run-a anomalous), decode tg -25% (39.2 vs 52.4 at 5807; 38.7 vs 50.9 at 4096), draft acceptance collapses ~90% -> 35-48%. Temp-0 smoke output token-IDENTICAL dev vs scratch (main model verifies drafts — output preserved, speed not). TASK 3: nextn host-copy reduction not directly logged; suggestive host_ms -12% (2331 vs 2656, small n). WHY EXCLUDED: ctx_other = shared KV cache (llama-context.cpp:384-387/:623, llama-kv-cache.cpp:194-205); only GEMMA4_ASSISTANT (iswa share callback) and EAGLE3/DFLASH (base cache v_cells_impl) implement it; nemochoonk's memory is llama_memory_hybrid_idx whose constructor has NO mem_other parameter — no shared-KV mechanism exists. Forcing ctx_other skips the catch-up (speculative.cpp:2283) leaving the draft KV unbuilt. No one-line change to propose; the ~25% catch-up share is inherent to the separate-KV design. Dev tree and repo untouched (diff -rq: llama-context.cpp only; git status clean). Scratch trees left in /tmp per constraints.
+
+## Draft-prefill fix attempt 3 (FINAL matrix, 2026-12-31) — report gpu-window/draft-prefill/fix3/summary.md
+Matrix at moe-cache 4096 x spec-draft-n-ubatch {512,2048,4096}, dev native build, pinned config, after-cleanup payloads. BEST CONFIG: moe 4096 + ub 512 (default) = fix2 cell: 8k med 1069.5 = -7.6%, 32k med 1205.8 = -9.3% vs plain (1158.2/1328.6); miss 0.364; tg 50.9 unchanged; ZERO OOM retries in all 6 fix3 runs (ub4096, which OOM'd 3x pre-cleanup, now starts clean — RAM relief fixed stability). UBATCH LEVER BACKFIRES: ub2048/ub4096 reduce the draft catch-up device time 25-28% (131 evals x 17 ms = 2095 ms -> 36 x 48 = 1576 ms -> 21 x 89 = 1515 ms) BUT the draft context's larger ubatch footprint pushes the io-engine plan from two-layers (compute 4832) to one-layer (3520/4002) — main prefill loss +0.30 s per 8k request exceeds the ~0.09 s/request draft-pass saving; net prefill worse (1010 vs 1069 at 8k), tg slightly lower (45.7), miss higher (0.395/0.400). RESIDUAL MATCHES ARCHITECTURAL SHARE: at best config the 8k added prefill time is +0.38 s/request vs the draft catch-up 0.35 s/request — the residual IS the draft's own full-prompt pass (plus nextn host copies, larger at 32k), proven inherent by the memshare experiment. Caveat: swap full again (76 kB free; each server run's model load pushes cold pages to swap) — two ub512 timing runs showed erratic 2-3x device-time evals (page-in stalls), environment noise; the identical config was clean in fix2 and is used for the ub512 cell row. No engine changes; repo clean; nothing deleted from /tmp.
+
+## Repush-2 preparation (2026-12-31) — STEP 1 verification + STEP 2 staging
+STEP 1: dev tree verified content-UNCHANGED since f4bfb4e — rebuilt /tmp/prework2 (bench/work/dev/base + delta-net.patch regenerated from git, sha256-identical to the existing copy), applied preselect-m3a-v4-feature.patch + zeroskip-experiment.patch + dev-measurements.patch in order (all exit 0); diff -r /tmp/prework2 vs bench/work/dev/src shows ONLY one .orig artifact (ggml-cuda/gated-delta-net-mma.cu.orig), ZERO content differences — no uncommitted engine changes exist; the three patches are current and complete for the push. STEP 2: created 9060xt/preselect-m3a/DRAFT-PREFILL.md (consolidated draft-prefill investigation+fix doc incl. fix2 sweep and fix3 cell tables verbatim), appended 'Update 2026-12-31 (2): draft prefill degradation' to 9060xt/preselect-m3a/REPORT.md (headline: same-config -14.6%/-6.7%; fix --moe-cache-mib 4096 -> -7.6%/-9.3%; residual architectural), refreshed 9060xt/preselect-m3a/LOG.md from gpu-window/LOG.md. Staged 9060xt/preselect-m3a/ via git add — NOT committed, NOT pushed (captain's commit+push).

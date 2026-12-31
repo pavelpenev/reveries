@@ -266,3 +266,28 @@ the captain's M3d native numbers (38.98 -> 40.70, +4.4%).
   whether to keep the experiment patch or decline it.
 - This update is staged for the captain's commit+push; the preparer committed and pushed
   nothing.
+
+### Update 2026-12-31 (2): draft prefill degradation
+
+Full consolidated write-up: `DRAFT-PREFILL.md` (this directory). Headline numbers:
+
+- Same-config draft prefill drop: **−14.6% native / −6.7% Docker** (the old 25-30%
+  figure was a cross-config artifact).
+- Root cause is **GPU memory, not host RAM**: with the draft loaded, the two-layers
+  prefetch plan + the pinned 5807 MiB expert cache no longer fits in GPU free memory
+  (room 4193 < 5807 MiB), so the planner keeps one-layer prefetch. Host-RAM relief
+  (our /tmp tmpfs cleanup, MemAvailable 50.1 -> 59.8 GiB) restored OOM stability but
+  did NOT change the plan or the drop.
+- **The fix (no engine changes): `--moe-cache-mib 4096`** restores two-layers prefill
+  (threshold matches the GPU-room math ~4193 MiB): drop shrinks to **−7.6% (8k) /
+  −9.3% (32k)** vs plain; miss rate 0.350 -> 0.364; decode tg and ~90% draft
+  acceptance unchanged. Larger `--spec-draft-n-ubatch` backfires (plan falls back to
+  one-layer) — leave it at default.
+- The residual −7.6%/−9.3% is **architectural**: the draft must re-process the whole
+  prompt (separate-KV design; memory sharing proven incompatible — acceptance
+  90% -> 35-48%, decode −25% in a scratch experiment; batching blocked at API level,
+  no PREFILL process type in llama_process). Further recovery needs an engine
+  redesign of the draft's prompt ingestion.
+- Environment notes for future benches: keep scratch off the /tmp tmpfs (it taxes
+  MemAvailable, which is what the planner reads); swap refills from other sessions
+  cause erratic runs — re-measure if numbers look erratic.
