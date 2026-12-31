@@ -1,6 +1,6 @@
 # Every engine option of reveries `0896688`
 
-Written 2026-12-29. It belongs to `GUIDE.md`.
+Written 2026-12-29, updated 2026-12-31. It belongs to `GUIDE.md`.
 
 **Line numbers** refer to llama.cpp b13449 plus `engine/` plus `llama.cpp.patch`, not to files in this repository. Short names: IE = `common/io-engine.cpp`, MC = `src/llama-moe-cache.cpp`, RP = `ggml/src/ggml-cuda/replay.cu`. **Marks:** [code] read in the source, [author] from the reveries author.
 
@@ -32,7 +32,7 @@ Written 2026-12-29. It belongs to `GUIDE.md`.
 | `draft-vocab` | auto, on, off | auto | from 65,536 words | on with a draft head |
 | `draft-copy` | auto, on, off, N up to 30 | auto | 11, less on small cards (IE:2126-2132) | 11 with a draft head; without one it was off on the author's PC |
 
-**Other thresholds in the plan:** 1 GiB of GPU memory stays free (IE:634-638). A larger batch may cost at most a quarter of the cache (IE:931-946). The context is halved until its GPU part is at most an eighth of the free GPU memory (IE:805-816).
+**Other thresholds in the plan:** 1 GiB of GPU memory stays free, or 640 MiB if you set `--moe-cache-mib` yourself (IE:634-638). A cache size that you set is kept before anything else: the engine copies one layer ahead instead of two rather than make the cache smaller (IE:1014). So leave it open, above all with a draft head (guide, section 3). A larger batch may cost at most a quarter of the cache (IE:931-946). The context is halved until its GPU part is at most an eighth of the free GPU memory (IE:805-816).
 
 **How drafts are chosen** [code]
 

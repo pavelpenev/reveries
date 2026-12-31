@@ -1,18 +1,19 @@
 # Nano's delta net on the RX 9060 XT
 
-Updated 2026-12-29 for reveries `0896688` (llama.cpp b13449). For the agent that works on reveries on the PC. It belongs to section 5.2 of `../GUIDE.md`.
+Updated 2026-12-31 for reveries `0896688` (llama.cpp b13449). For the agent that works on reveries on the PC. It belongs to section 5.2 of `../GUIDE.md`.
 
-**Where things stand:** our patch runs on the card. It reads 6.7% and writes 2.5% faster [card]. It applies to `0896688` without changes. Three things are still open:
+**Where things stand:** our patch runs on the card. It reads 6.7% and writes 2.5% faster [card]. It applies to `0896688` without changes, and the kernel tests pass there [card]. Two things are still open:
 
 1. Is the quality the same? The first test couldn't show a loss (step 3).
 2. Do its kernels work with `replay`, the new way of starting kernels? By the code they do (step 4).
-3. Is llama.cpp's block kernel faster for reading? It's switched off for this card, and a small patch switches it on (step 5).
+
+**Settled:** llama.cpp's block kernel is slower for Nano (step 5).
 
 How sure each statement is:
 
 | Mark | Meaning |
 |---|---|
-| [card] | measured on the RX 9060 XT, from our pull request 30 |
+| [card] | measured on the RX 9060 XT: our pull request 30, and the PC's log up to 2026-12-31 |
 | [Mac] | measured on an M5 Pro |
 | [offline] | compiled for gfx1200 with clang 22, or run in a CPU emulator of the real kernel source |
 | [calc] | calculated |
@@ -24,11 +25,11 @@ How sure each statement is:
 |---|---|
 | `delta-net.patch` | **the current patch**, the same file as in our pull request 30 |
 | `dockerfile.patch` | applies it in the Docker build and adds the tests; made for `0896688` |
-| `block-kernel.diff` | switches on llama.cpp's block kernel, only for step 5 |
+| `block-kernel.diff` | switches on llama.cpp's block kernel. Tested and not needed for Nano (step 5) |
 | `card/` | test and benchmark scripts |
 | `port-0896688.md` | the check of the patch against `0896688` |
 
-**If you already use the patch from pull request 30, you have the right one.** Only `block-kernel.diff` is new.
+**If you already use the patch from pull request 30, you have the right one.**
 
 ## What the patch does
 
@@ -130,60 +131,24 @@ cmp /path/to/work/replay-on.kld /path/to/work/replay-off.kld && echo identical
 
 ## Step 5: Which kernel is fastest?
 
-**llama.cpp already has a kernel that takes 16 updates at once** and does most of the work on the matrix cores. Another engine has such a kernel for this card, too. But llama.cpp only uses its own on other AMD chips, and only for models with 16, 32, 48 or 64 heads. Nano has 24. In the first version of these instructions I called it "not worth trying" just because llama.cpp never picks it. That was a weak reason.
+**The block kernel is out** [card, 2026-12-31]. llama.cpp has a kernel that takes 16 updates at once on the matrix cores, and `block-kernel.diff` switches it on for this card and for 24 heads. The PC tested it on the unmodified engine:
 
-`block-kernel.diff` allows it for this card and for 24 heads. It compiles for gfx1200 [offline]. **It hasn't run properly on this card yet.** On 2026-12-30 the PC tried it in the model together with `delta-net.patch`. That can't work: the patch shortens the state to 64 columns, and the kernel needs 128. Follow the steps below instead.
+| Heads | Block kernel against the ordinary one, from 64 tokens on |
+|---|---|
+| 16 | 6–46% faster |
+| **24, like Nano** | **3–15% slower**, most at 1,024 tokens |
 
-It only works with the padded state of 128 columns. So one benchmark run compares both ways: the rows "native" use our kernels, and the rows "padded" use the block kernel from 64 updates on.
+- Its results were correct: all 100 tests of the operation passed. From 1 to 5 tokens there was no difference.
+- It needs the full state of 128 columns. Our patch computes 64, so the two don't work together, and forcing it gave garbage.
+- For models with 16 heads it could be worth a pull request to llama.cpp.
+
+**What's left is skip against joined:**
 
 ```bash
-# first our patch alone
 docker compose run --rm --build test sh card/gdn-bench.sh | tee gdn-ours.txt
-
-# then with the block kernel
-cat "$D/block-kernel.diff" >> delta-net.patch
-docker compose run --rm --build test sh card/run-card-tests.sh
-docker compose run --rm test sh card/gdn-bench.sh | tee gdn-block.txt
-
-# back to our patch alone
-cp "$D/delta-net.patch" .
 ```
 
-**How to read it**
-
-- **The test that counts is "op against the CPU".** It must be `ok` in all three modes. It covers Nano's exact size, and it's the only check of this kernel's numbers on a card that llama.cpp left out.
-- **"bit comparisons" will say FAILED in all three modes,** and the last line will be "some FAILED". That's expected: the two kernels round differently, so "native vs padded" differs for 64 and 512 tokens. Any other line with DIFFERENT is a real problem. The replay lines use only our kernels and must stay identical.
-- **If "padded" shows the same times in both files,** the block kernel wasn't used.
-- **In `gdn-block.txt`, compare** "padded" with the better of "native, skip" and "native, joined", at 512 and 2,048 tokens. The three columns of "padded" should be about equal there, because the block kernel ignores the mode.
-
-| Result at 2,048 tokens | What to do |
-|---|---|
-| Joined is at least 5% faster than skip, at 512 tokens too | use joined, if it also passed step 3 |
-| The block kernel is at least 25% faster than our best mode | test it in the model (step 6) |
-| The block kernel is slower or about equal | keep our patch, and stop working on this kernel |
-
-**How much is there to win?** The delta rule was about 13% of the reading time, measured on an older version on the author's card. Our patch has saved about 6 of those 13 points. Halving the rest would make reading 3–4% faster [calc]. Strata's block kernel made this step 1.25 times as fast on an RX 9060 XT, and reading as a whole gained 2%.
-
-**Does the model reach the block kernel at all?** By the code, yes, for prompts from 22 tokens on, with or without a draft head. With a draft head, a small extra kernel first replays the pending updates. Shorter passes, and so all writing, stay with the ordinary kernel. **But with our patch the model never uses it,** because it doesn't accept the state of 64 columns. That's why step 6 tests it on the unmodified engine.
-
-**Three things that may hold the block kernel back**
-
-- **It computes all 128 columns,** although 64 of them are zero.
-- **It needs 58 KB of fast group memory per work group.** With 128 KB per unit and 16 units, only 32 groups fit on the card at once, but one layer needs 48 [calc]. Check the number of units with HIP's `multiProcessorCount`. If it computed only the 64 live columns, it would need 24, and all of them would fit. **So this is the first improvement to try.**
-- **It uses all 256 registers, and 3 values go to a small stack** [offline]. `replay` then starts it with a packet of its own, which is fine. On the chips where llama.cpp uses this kernel, 247 values go to the stack.
-
-The other form of the kernel, with 32 columns per group, puts 11 values on the stack and needs twice as many groups [offline]. I'd start with the wide one.
-
-### If the block kernel wins
-
-That means: faster alone, and faster reading in the model than with our patch. It works with the original state of 128 columns. That fits well with the version that the reveries author might accept, because saved chats, Vulkan and `genesis` would stay as they are:
-
-1. **Keep the state at 128 × 128.**
-2. **Reading, from 64 updates on:** the block kernel, only for the 64 live columns.
-3. **Writing and short passes:** our skip kernel, also only for the live columns.
-4. **Pass two hints with the operation:** the number of live columns (64) and the updates per token (3). Set them only with `--io-engine reveries`. Backends that ignore them still compute the right result.
-
-Two traps: with the hints, the outputs of the first two updates of a token are not valid, so tests must skip them. And drafts are rolled back in steps of three.
+Compare the rows "native, skip" and "native, joined" at 512 and 2,048 tokens. If joined is at least 5% faster at both, use it, provided it also passed step 3. Otherwise keep skip.
 
 ## Step 6: Is Nano faster?
 
@@ -199,17 +164,10 @@ Then:
 # only if joined won in step 5
 printf 'FROM reveries:delta-net\nENV GGML_GDN_JOINED=1\n' | docker build -t reveries:delta-net-joined -
 
-# only if the block kernel won in step 5: the unmodified engine with the block kernel, without our patch
-cp "$D/block-kernel.diff" delta-net.patch
-docker compose build && docker tag reveries:b13449 reveries:block
-cp "$D/delta-net.patch" . && docker tag reveries:delta-net reveries:b13449
-
-card/speed.py /path/to/models model.gguf --draft draft-head.gguf reveries:before reveries:delta-net reveries:block
+card/speed.py /path/to/models model.gguf --draft draft-head.gguf reveries:before reveries:delta-net
 ```
 
 Name the images that you built. They take turns, three fresh starts each. `reveries:delta-net` is skip.
-
-**`reveries:block` changes the rounding of prompts,** so it needs its own quality test before you use it: `AFTER=reveries:block card/quality.sh ...` as in step 3. In that run the rows native, skip and joined all show the block kernel.
 
 **Keep the patch if** reading at 64K is at least 3% faster and writing isn't slower. With the same speed it still saves about 25 MB per chat, as long as steps 2 and 3 pass.
 
@@ -236,9 +194,8 @@ In µs per layer [Mac]. They are not a forecast: most of the Mac's gain beyond t
 
 ## Not checked
 
-- Nothing in this folder has run on the card since `0896688`. The speeds from pull request 30 are from an older version.
-- `block-kernel.diff` has only been compiled, and only with clang 22. That prompts reach it is read from the code.
-- The Docker build and the commands in steps 4 to 6.
+- The speeds from pull request 30 are from an older version. With `0896688` the kernel tests have run on the card, but not the quality test (step 3).
+- The Docker build and the commands in steps 4 to 6, on the PC.
 - Two GPUs.
 
 **Upstream:** our pull request 30 was closed without merging; the reasons are in section 11 of the main guide. The part for non-square states comes from the open llama.cpp pull request #32765. llama.cpp wants AI use disclosed in pull requests. Ask the user before you open one.

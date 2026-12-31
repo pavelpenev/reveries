@@ -1,6 +1,6 @@
 # Task test: 310 questions
 
-Shows whether the smaller fixed weights (5-bit and 4-bit FITQ) cost knowledge. These two kinds of question showed losses on the Mac, where coding tasks showed none.
+Shows whether the smaller fixed weights (5-bit and 4-bit FITQ) cost knowledge. These two kinds of question showed losses on the Mac, where coding tasks showed none. **The preselection for the output layer doesn't need this test:** it computes the same bits, and the first 127 answers were identical.
 
 | Set | Questions | Answer |
 |---|---:|---|
@@ -60,7 +60,7 @@ Don't add a third round because the result is close. That would make a chance re
 
 **Check the first lines of the output too:**
 
-- **The speed shows whether a round ran with the right file:** about 43 tok/s for 8 bits, 55 for FITQ-5 and 61 for FITQ-4, in both rounds.
+- **The speed shows whether a round ran with the right file:** about 43 tok/s for 8 bits, 55 for FITQ-5 and 61 for FITQ-4, in both rounds. That's for the Docker image. The PC's native build reached 37 with 8 bits, so use one build for all files.
 - **Empty or cut-off answers** should be 0 or close to it. The limit is 32,768 tokens including the thinking. In the first task tests on this PC, up to 5 of 8 answers were empty, probably because 512 tokens were too few.
 - **Rough reference for one round:** Mistral's API got 175 and 180 of 210 in `knowledge`, and 47 and 53 of 100 in `facts`. The Mac with two-bit experts got 168 and 42. Those ran in another program with another system prompt, so only a large gap means something. If `base` is far below, look for a mistake in the setup first.
 
