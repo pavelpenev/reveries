@@ -1849,3 +1849,11 @@ gpu-window/review2-opencache/ (payloads regenerated on DISK at
 gpu-window/payloads/ per the tmpfs hygiene rule). Then (1) FITQ5 task-test two
 rounds, (4) 60K+ continuing chat, (5) delta-net quality test. (3) preselect
 Docker re-measure only if the 8-bit no-draft setup is wanted.
+
+### Stop order (2027-01-01 04:20)
+Captain: "stop the bench, I asked just to reread the review." The review2-opencache
+run was stopped after ~4 minutes (process stopped, container removed, VRAM verified
+released); the task-test night script was staged but never started. One partial data
+point preserved (gpu-window/review2-opencache/opencache-ub512/config.txt): cache size
+open at ctx 262144 + FITQ5 + draft -> planner auto-picked `--moe-cache-mib 4592`,
+`prefetch-prompt on, two layers at a time`. No speed numbers were collected.
