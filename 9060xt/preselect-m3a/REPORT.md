@@ -348,3 +348,48 @@ tokens ±1% with disjoint regions, one fresh server per unit). Full write-up:
   3.5-4.8 chars/token, not 2.5); never use nested-prefix payloads in one server
   (prefix cache makes `prompt_n` count only new tokens); warmup prompt must be
   distinct from all measured prompts.
+
+### Update 2027-01-01 (2): review-2 order items 1, 4, 5 complete
+
+**Item 1 — 310-question task test, two rounds, Docker `reveries:main-0896688`, no
+draft, ctx 262144, cache size open** (protocol: `9060xt/task-test/README.md`;
+raw results on the PC in `~/opt/nemochonk/task-test/`). 620 answers per file:
+
+| file | right (r1, r2) | tok/s | together vs base (95% range) | verdict per the pre-fixed rule |
+|---|---|---|---|---|
+| base (8-bit) | 460 (228, 232) | 42.1 | — | reference (knowledge 353/420, facts 107/200 — inside the API reference range) |
+| FITQ-5 | 450 (227, 223) | 53.8 | +1.6 (−0.3 to +3.7) | **good enough, use the file** |
+| FITQ-4 | 456 (231, 225) | 59.1 | +0.6 (−1.6 to +2.7) | **good enough, use the file** |
+
+Both FITQ files pass (range includes 0, upper end below 5). The facts lines are
+the only unclear ones (upper end ≥5: fitq5 −3.5…+6.0, fitq4 −3.0…+5.5) → per the
+rule, keep the larger file for facts and test code reviews next. FITQ-4 is closer
+to base than FITQ-5 on the together line and faster. Cut-offs/empties: 1–2 per
+file (limit 32,768 tokens incl. thinking).
+
+**Item 4 — continuing chat at 60K+ history** (FITQ-5 + draft, cache open, Docker,
+temp 0; `gpu-window/chat60k/`). Turn 1 feeds a 64k-token document: prompt_n
+64,085, TTFT 50.9 s @1260 t/s. Turns 2–6 with history 64,134→64,570 tokens:
+**prompt_n (re-read) = 53 / 142 / 21 / 148 / 141 tokens only**, TTFT 0.28–1.11 s,
+wall 1.7–3.3 s per turn. At 60K+ history a continuing chat re-reads only the new
+tokens — the prefix cache holds at 60k scale (extends the earlier 1,607-token
+finding); no ~3 s/turn re-read cost.
+
+**Item 5 — delta-net patch quality test** (`delta-net/GUIDE.md` step 3, script
+`card/quality.sh`, BEFORE=`reveries:main-0896688` AFTER=`reveries:deltanet-c8db26f`,
+CHUNKS=16, 72k held-out tokens, PPL 14.0; `gpu-window/deltanet-quality/work/`).
+Rule: a mode passes if the whole 95% interval of its loss is below 0.005 nats/token.
+
+| mode | loss, nats/token | 95% interval | same best word | verdict |
+|---|---|---|---|---|
+| noise (old build, ub 512) | 0.00000 | 0.00000 to 0.00000 | 99.99% | passes |
+| native | 0.00000 | 0.00000 to 0.00000 | 99.99% | passes |
+| skip (the default) | +0.00023 | −0.00111 to +0.00157 | 96.55% | **passes** |
+| joined | −0.00017 | −0.00159 to +0.00125 | 96.60% | **passes** |
+
+The delta-net patch shows no quality loss on this text; all modes pass with wide
+margin. (Text PPL 14.0 is above the guide's preferred 2–8; hard text is more
+sensitive to loss, and the noise row shows the measurement floor is ~0.)
+
+**Order status:** items 1, 2, 4, 5 done; item 3 (re-measure the preselection's
++4.3% in Docker) is conditional on the captain wanting the 8-bit no-draft setup.
