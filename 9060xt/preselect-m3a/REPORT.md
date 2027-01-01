@@ -393,3 +393,20 @@ sensitive to loss, and the noise row shows the measurement floor is ~0.)
 
 **Order status:** items 1, 2, 4, 5 done; item 3 (re-measure the preselection's
 +4.3% in Docker) is conditional on the captain wanting the 8-bit no-draft setup.
+
+### Update 2027-01-01 (3): delta-net guide step 4 (replay) — works, and faster
+
+Per `delta-net/GUIDE.md` step 4 (was "[not run]"); `gpu-window/deltanet-replay/`.
+
+- **Part A (logits):** `llama-perplexity` on the delta-net image, ctx 4096,
+  `--chunks 8`, replay on vs off → saved logits **bit-identical** (`cmp` clean),
+  PPL 15.2329 ± 0.38229 in both.
+- **Part B (draft server):** delta-net image + FITQ-5 fixed weights + draft head,
+  cache size open, ctx 262144, temp 0, three calibrated 8k prompts × 256 tokens →
+  answer texts **identical** with replay on and off in all three runs; writing
+  speed median **71.15 t/s with replay vs 63.85 without (+11.4%)** (per run
+  +8.4 / +10.3 / +14.4%). The guide's "best sign that it works is speed" holds.
+
+The delta-net patch's kernels record and replay correctly. All open items in the
+delta-net guide are now closed (step 3 quality passes, step 4 replay works and is
+faster, step 5 block kernel settled as slower).
