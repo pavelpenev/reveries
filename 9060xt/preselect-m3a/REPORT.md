@@ -291,3 +291,33 @@ Full consolidated write-up: `DRAFT-PREFILL.md` (this directory). Headline number
 - Environment notes for future benches: keep scratch off the /tmp tmpfs (it taxes
   MemAvailable, which is what the planner reads); swap refills from other sessions
   cause erratic runs — re-measure if numbers look erratic.
+
+### Update 2026-12-31 (3): captain's second review — decisions and corrections
+
+From `origin/9060xt-guides` @ 4c697c7 (`9060xt/REVIEW-preselect-m3a.md`, second
+review). Decisions:
+
+- **Preselection: works, but only with 8-bit weights and no draft head** (+4.3%,
+  same bits). With the draft head or FITQ: −2.0 to +0.2% → leave it off there.
+- **Zero-skip: dropped** (+1.1% alone, ~250 MiB, 9/9 texts change). Note: the
+  earlier "+5.55% stacked" figure includes 4.3 points of preselection.
+- **Block kernel: dropped** (3–15% slower with Nano's 24 heads).
+- **`prefetch-prompt-min` stays 2,048; `--spec-draft-n-ubatch` stays 512** (set by
+  hand — the real default is the model batch size 4,096, arg.cpp:4336).
+- **`--moe-cache-mib 4096` is not the final answer: leave the cache size open.**
+  A set size is kept first and forces the one-layer fallback; an open size tries
+  two layers first. Full corrections list in `DRAFT-PREFILL.md` §7, including: the
+  draft head's 1,716 MiB are its own experts; the overflow fallback is not
+  "structurally blocked" (only the output layer reruns from the kept hidden state;
+  only matters for a 2-bit copy); the memory plan does not count the
+  preselection's ~390 MiB copy; test versions should be built in Docker (ROCm
+  7.2.1) — the native 7.15 build is 10–11% slower and `replay` brings nothing
+  there; and the M3d table's smaller draft-prefill drops (6.6/4.4/3.8%) are
+  unexplained because that log names neither cache size nor draft ubatch.
+
+Captain's order (in progress on the PC): 1) FITQ-5 task-test, two rounds, Docker;
+2) FITQ-5 + draft at `--ctx-size 262144` with the cache size open, ubatch 512 vs
+4,096 — prefill at 8K/32K/64K, decode, and the `same as:` line (running now,
+gpu-window/review2-opencache/); 3) preselect +4.3% re-measured in Docker (only if
+the 8-bit no-draft setup is wanted); 4) a continuing chat of 60K+ tokens —
+`prompt_n` and wait per turn; 5) the delta-net patch quality test.

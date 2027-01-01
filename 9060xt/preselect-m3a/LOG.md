@@ -1823,3 +1823,29 @@ Matrix at moe-cache 4096 x spec-draft-n-ubatch {512,2048,4096}, dev native build
 
 ## Repush-2 preparation (2026-12-31) — STEP 1 verification + STEP 2 staging
 STEP 1: dev tree verified content-UNCHANGED since f4bfb4e — rebuilt /tmp/prework2 (bench/work/dev/base + delta-net.patch regenerated from git, sha256-identical to the existing copy), applied preselect-m3a-v4-feature.patch + zeroskip-experiment.patch + dev-measurements.patch in order (all exit 0); diff -r /tmp/prework2 vs bench/work/dev/src shows ONLY one .orig artifact (ggml-cuda/gated-delta-net-mma.cu.orig), ZERO content differences — no uncommitted engine changes exist; the three patches are current and complete for the push. STEP 2: created 9060xt/preselect-m3a/DRAFT-PREFILL.md (consolidated draft-prefill investigation+fix doc incl. fix2 sweep and fix3 cell tables verbatim), appended 'Update 2026-12-31 (2): draft prefill degradation' to 9060xt/preselect-m3a/REPORT.md (headline: same-config -14.6%/-6.7%; fix --moe-cache-mib 4096 -> -7.6%/-9.3%; residual architectural), refreshed 9060xt/preselect-m3a/LOG.md from gpu-window/LOG.md. Staged 9060xt/preselect-m3a/ via git add — NOT committed, NOT pushed (captain's commit+push).
+
+## 2026-12-31 (late) — captain's second review (origin/9060xt-guides @ 4c697c7)
+
+Pulled the guide branch; the captain reviewed f4bfb4e + dff0ca5 (REPORT.md,
+DRAFT-PREFILL.md, ZEROSKIP-DESIGN.md, new LOG.md parts, and from the patch the
+sampler check, check mode and margin; zeroskip-experiment.patch not read; nothing
+run on the card). Decisions: preselect only for 8-bit + no draft head (+4.3%);
+zero-skip DROPPED; block kernel dropped; prefetch-prompt-min 2048 kept; draft
+ubatch 512 kept (set by hand — real default is model batch 4096). Corrections
+applied to DRAFT-PREFILL.md (new §7) and REPORT.md (Update 3): leave
+--moe-cache-mib open (set size is kept first -> one-layer fallback; open tries two
+layers first; ~3800 MiB expected auto in the fix2 setup; at ctx 262144 max ~3160
+fits); 512 is not the ubatch default (arg.cpp:4336); draft's 1716 MiB = own
+experts; overflow fallback not structurally blocked (output-layer rerun from kept
+hidden state; 2-bit only); memory plan doesn't count the preselect copy (~390 MiB);
+build test versions in Docker 7.2.1 (native 7.15 is 10-11% slower); zero-skip is
++1.1% alone, not "+5.55% stacked"; M3d draft-prefill drops (6.6/4.4/3.8%) remain
+unexplained (log names no cache size / ubatch).
+
+Captain's order being executed: (2) first — FITQ5 + draft @ ctx 262144, cache size
+OPEN, ubatch 512 vs 4096, prefill 8K/32K/64K + decode + `same as:` line, Docker
+reveries:main-0896688 — script gpu-window/bin/review2-opencache.sh, outputs in
+gpu-window/review2-opencache/ (payloads regenerated on DISK at
+gpu-window/payloads/ per the tmpfs hygiene rule). Then (1) FITQ5 task-test two
+rounds, (4) 60K+ continuing chat, (5) delta-net quality test. (3) preselect
+Docker re-measure only if the 8-bit no-draft setup is wanted.

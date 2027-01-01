@@ -81,11 +81,13 @@ for EVERY token of every ubatch (~50 MB per 4096-token ubatch).
   from two-layers (compute 4832) to one-layer (3520/4002) — main prefill loss
   (+0.30 s per 8k request) exceeds the draft-pass saving (~0.09 s/request). Net
   negative on every axis (prefill 1010 vs 1069 at 8k, tg 45.7 vs 50.9, miss 0.395-0.400
-  vs 0.364). Leave `--spec-draft-n-ubatch` at default.
+  vs 0.364). Leave `--spec-draft-n-ubatch` at 512 (set it by hand — see the correction
+in §7: 512 is NOT the engine default).
 
-## 4. THE FIX (no engine changes)
+## 4. The `--moe-cache-mib 4096` measurement (see §7 — captain: leave the size open)
 
-**`--moe-cache-mib 4096` restores two-layers prefill with the draft loaded.** The
+**`--moe-cache-mib 4096` restores two-layers prefill with the draft loaded** (at the
+short context of this test). The
 threshold matches the GPU-room math exactly: two-layers + full cache fits iff cache ≤
 ~4190 MiB (room 4193 MiB); 4608 does not fit, 4096 fits by ~97 MiB. Measured (fix2
 sweep, dev native build, draft cell, pinned config):
@@ -107,10 +109,10 @@ ubatches 3178 → 2862 ms at constant 6599 nodes (plain: 2731 ms); miss rate 0.3
 prefill (1068.6 vs 1069.5) and only raises the miss rate — 4096 is the largest cache
 that still fits two-layers = smallest cache sacrifice.
 
-fix3 confirmed the ubatch lever backfires (table in §3; leave
-`--spec-draft-n-ubatch` at its default 512).
+fix3 confirmed the ubatch lever backfires (table in §3; keep
+`--spec-draft-n-ubatch 512`, set by hand — §7).
 
-## 5. Residual is architectural
+## 5. Residual is architectural (captain, §7: possibly not all of it — see below)
 
 The remaining **−7.6% (8k) / −9.3% (32k)** matches the draft's own full-prompt pass:
 at the best config the 8k added prefill time is +0.38 s per request vs the draft
@@ -138,3 +140,50 @@ Further recovery requires an engine redesign of the draft's prompt ingestion.
 The fix2 sweep table (§4) and the fix3 cell table are reproduced verbatim in
 gpu-window/draft-prefill/fix2/summary.md and fix3/summary.md; raw logs and responses in
 the same directories (server-sweep-*.log, server-fix3-*.log, resp-*.json).
+
+## 7. Second review corrections (captain, 2026-12-31, origin/9060xt-guides @ 4c697c7)
+
+The captain read this document and the branch and corrected the following. His
+decisions table also **drops zero-skip** (+1.1%, ~250 MiB, 9/9 texts change) and
+scopes preselection to **8-bit weights with no draft head only** (+4.3%; −2.0 to
++0.2% with the draft head or FITQ → leave off).
+
+1. **`--moe-cache-mib 4096` is not the best fix; leave the size open.** A set cache
+   size is kept first, so when it does not fit beside two layers the engine falls
+   back to one layer ahead (`choose_gpu`: `wish.cache > 0 && first_that_fits(true,
+   true)`); without a set size it tries two layers first and gives the cache the
+   rest. Expected auto pick in the fix2 test setup: ~3,800 MiB with the same reading
+   speed as 4,096 (3,584 measured just as fast). The right size changes with the
+   context, the draft head and the fixed weights: 4,096 fits the short test context
+   by only 97 MiB; at `--ctx-size 262144` the author's card picked 2,777 MiB with
+   two layers and at most ~3,160 would fit there, so a set 4,096 would bring back
+   the slow one-layer path. If a comparison needs a set size, start that setup once
+   without it and take the number from the start-log line `same as:`
+   (common/io-engine.cpp:3039).
+2. **`--spec-draft-n-ubatch` default correction.** This document called 512 the
+   default; it is not. The default is the model's batch size (arg.cpp:4336), 4,096
+   here; `compose.yml` sets 512. Always set it by hand.
+3. **The draft head's 1,716 MiB are its own experts** (512 experts = 1,632 MiB) plus
+   its fixed weights (85 MiB); it shares the word table and the output layer with
+   the main model.
+4. **"Structurally blocked" was too strong for the overflow fallback** (preselect
+   review point 3). The chat's KV cache does not have to be rolled back; only the
+   output layer has to run again from the kept last hidden state (log option iii).
+   This only matters for a 2-bit copy — the 4-bit lists never overflowed (max 2,002
+   of 4,096).
+5. **The memory plan does not count the preselection's copy** (~390 MiB). With
+   zero-skip as well only ~30 MiB were left. Count it before leaving the cache size
+   open together with the preselection.
+6. **Build test versions in Docker (ROCm 7.2.1).** The native dev build uses the
+   host's ROCm 7.15 and writes 10–11% slower; `replay` brings nothing there
+   (38.98 with vs 38.78 without). The percentages in this document come from that
+   native build.
+7. **Zero-skip is not "+5.55% stacked"** — 4.3 of those points come from the
+   preselection; zero-skip alone is +1.1%.
+8. **The residual may not be all architectural.** In the M3d table, reading with
+   the draft head was only 6.6% slower at 8K, 4.4% at 32K and 3.8% at 128K, against
+   7.6% and 9.2% with the cache set to 4,096. What was different there is not
+   recorded — the log names neither the cache size nor the draft head's batch size
+   for that table. (Action from the captain's order: re-measure with the cache size
+   left open at `--ctx-size 262144`, ubatch 512 and 4,096 — see
+   gpu-window/review2-opencache/.)
