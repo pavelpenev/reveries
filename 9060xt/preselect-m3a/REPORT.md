@@ -321,3 +321,30 @@ Captain's order (in progress on the PC): 1) FITQ-5 task-test, two rounds, Docker
 gpu-window/review2-opencache/); 3) preselect +4.3% re-measured in Docker (only if
 the 8-bit no-draft setup is wanted); 4) a continuing chat of 60K+ tokens —
 `prompt_n` and wait per turn; 5) the delta-net patch quality test.
+
+### Update 2027-01-01: review-2 order item 2 results (cache size open, ctx 262144)
+
+Measured per the captain's order (FITQ-5 + draft head, `--ctx-size 262144`, NO
+`--moe-cache-mib`, Docker `reveries:main-0896688`, ubatch 512 vs 4096, plus
+no-draft reference arms; payloads calibrated via `/tokenize` to 8000/32000/64000
+tokens ±1% with disjoint regions, one fresh server per unit). Full write-up:
+`gpu-window/review2-opencache/SUMMARY.md` on the PC.
+
+- **Open cache size keeps two-layers prefetch with the draft loaded** in all
+  units — the captain's hypothesis confirmed. Auto picks: 4624 MiB (ub512),
+  4090 MiB (ub4096), 6915 MiB (no draft).
+- Reading t/s (medians of 3): plain 1359/1355/1331 at 8K/32K/64K; ub512
+  1252/1281/1258; ub4096 1262/1295/1272. **Draft prefill drop vs plain: −7.9/
+  −5.4/−5.5% (ub512), −7.2/−4.4/−4.4% (ub4096)** — better than the pinned-4096
+  configuration, with no hand-set size.
+- ub512 vs ub4096 near parity (READ +1-1.5% for 4096, WRITE +1-2% for 512, inside
+  noise). The earlier ub4096 backfire was the PINNED cache size, not ub4096.
+- Writing t/s: 61-72 with draft vs 54-56 plain (+13 to +29%).
+- **Likely answer to the M3d mystery (correction #8):** M3d's smaller drops
+  (6.6/4.4/3.8%) match this run's ub4096 arm (−7.2/−4.4/−4.4%; 32K matches
+  exactly at 4.4%) — hypothesis: M3d used the default ubatch 4096 with an
+  unpinned cache. Not proven (different build/weights/ctx).
+- Method lessons: calibrate payload tokens via `/tokenize` (corpus density is
+  3.5-4.8 chars/token, not 2.5); never use nested-prefix payloads in one server
+  (prefix cache makes `prompt_n` count only new tokens); warmup prompt must be
+  distinct from all measured prompts.
