@@ -410,3 +410,52 @@ Per `delta-net/GUIDE.md` step 4 (was "[not run]"); `gpu-window/deltanet-replay/`
 The delta-net patch's kernels record and replay correctly. All open items in the
 delta-net guide are now closed (step 3 quality passes, step 4 replay works and is
 faster, step 5 block kernel settled as slower).
+
+### Update 2027-01-01 (4): partial results — overflow fallback implemented and verified; CAP chunk code-complete but unverified
+
+**Overflow fallback (env-gated `LLAMA_PRESELECT_FALLBACK=1`, inert by default) —
+implemented and VERIFIED.** Design: `PRESELECT-FALLBACK-DESIGN.md` (rev 2). The
+preselect op's count row already signals overflow (`ids[0] > CAP` — the atomicAdd
+happens before the CAP check), so detection needed no kernel change. The hook is
+post-eval in the logits extraction block (llama-context.cpp), replay=on safe; on
+overflow it recomputes that token's FULL output-layer logits on the host CPU from
+the kept hidden state and patches the logits row before sampling. KV cache
+untouched (captain review-2 correction #4).
+
+Verification (forced overflow via a temporary margin-1000 recompile, since
+reverted; records in `FALLBACK-FITQ-TEST.md`):
+- Q8_0: with fallback, temp-0 output EXACTLY equals the no-preselect plain run;
+  without fallback, garbage (silent-drop bug reproduced). Margin-7 inertness
+  confirmed (preselect+fallback identical to preselect-only).
+- FITQ-5 (fixed-weights=fixed-5bit.gguf, 194 tokens): fallback output
+  byte-IDENTICAL to the no-preselect reference (194/194); no-fallback control
+  diverges; ulp vs the GPU full-layer reference: median 6.68e-06, max 7.02e-03,
+  ZERO argmax flips.
+
+**Cost finding (revises the 2-bit plan):** at a forced 100% fire rate the CPU
+recompute costs ~1.67 s/token — at the 2-bit margin-7 fire rate (~4%, 20/512
+lists over CAP 4096) that would amortize to ~67 ms/token and collapse decode.
+Fix: the observed 2-bit m7 list maximum is 24,931, so raising CAP to 32,768
+covers it with ~30% headroom and leaves the fallback as a rare safety net.
+
+**CAP env chunk (`LLAMA_PRESELECT_CAP`, default 4096) — CODE-COMPLETE BUT
+UNVERIFIED. Do not rely on it yet.** The plumbing is in place (host env reader,
+select kernel takes `cap` as an argument, graph/check-mode/fallback all
+env-aware; build current) but the implementing agent was interrupted mid-test:
+its matrix runs showed repeated server-start failures under RAM pressure (full
+swap, other sessions active). Orchestrator spot-check: default-env server starts
+and loads the model fine; end-to-end default-behavior identity NOT yet verified.
+Next session must run the default-unchanged smoke and the CAP=64 fallback-fire
+test before this chunk is trusted.
+
+**Patch inventory:** `preselect-fallback-cap-experiment.patch` (25,689 B, sha256
+4fcc33268d1d97077a5fb99d0a17e3c7da0cf4e07382cb83216f4807e5221b46, 7 files)
+contains BOTH the verified fallback and the unverified CAP chunk (they share
+files). It applies on top of preselect-m3a-v4-feature.patch +
+zeroskip-experiment.patch + dev-measurements.patch; reconstruction verified
+byte-identical to the dev tree (all four patches exit 0, diff -r zero
+differences). The fallback and CAP portions can be separated by hunk surgery
+later if the captain wants the verified part isolated. The branch's older
+`preselect-m3a.patch` copy is unchanged by this update (still the reviewed
+version; its refresh relative to the v4 patches remains a pending captain
+decision).

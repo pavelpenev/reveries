@@ -1857,3 +1857,18 @@ released); the task-test night script was staged but never started. One partial 
 point preserved (gpu-window/review2-opencache/opencache-ub512/config.txt): cache size
 open at ctx 262144 + FITQ5 + draft -> planner auto-picked `--moe-cache-mib 4592`,
 `prefetch-prompt on, two layers at a time`. No speed numbers were collected.
+
+## 2027-01-01 (afternoon) — partial-results branch update (fallback verified, CAP unverified)
+- Overflow fallback implemented (env-gated) and verified on Q8_0 and FITQ-5 forced-overflow
+  tests (byte-identical to no-preselect references, 0 argmax flips). Records:
+  FALLBACK-FITQ-TEST.md, PRESELECT-FALLBACK-DESIGN.md rev 2 (incl. the CPU-recompute cost
+  finding ~1.67 s/token at 100% fire and the CAP-32768 revision of the 2-bit plan).
+- CAP env chunk code-complete but UNVERIFIED (agent interrupted mid-test; matrix runs showed
+  server-start failures under RAM pressure). Labeled do-not-rely-on yet in REPORT.md.
+- New delta patch preselect-fallback-cap-experiment.patch (sha256 4fcc3326..., 25,689 B,
+  7 files) generated and reconstruction-verified byte-identical against the dev tree on top
+  of the v4-feature + zeroskip + dev-measurements stack. Contains both verified and
+  unverified code (shared files); separation by hunk surgery possible later.
+- Operational lesson recorded on the PC: interrupting a subagent does NOT kill its
+  grandchild processes — its test script kept spawning servers; orchestrator killed the
+  orphan tree (PID 1753986 et al.) and verified GPU free.

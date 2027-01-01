@@ -1,0 +1,435 @@
+diff -ruN '--exclude=*.orig' /tmp/prework/common/common.cpp /home/pav/opt/nemochonk/reveries/bench/work/dev/src/common/common.cpp
+--- a/common/common.cpp	2027-01-01 14:01:50.540656687 +0200
++++ b/common/common.cpp	2027-01-01 13:23:17.073690353 +0200
+@@ -2227,6 +2227,19 @@
+     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+ }
+ 
++// LLAMA_PRESELECT_CAP: candidate-list capacity (CAP) of the nemochonk_preselect op,
++// env-configurable, default 4096 (design: tools/PRESELECT-FALLBACK-DESIGN.md COST FINDING).
++// Host-side only. Read once (magic static). Keep in sync with the copies in
++// ggml-cuda/internal-ops.cu, ggml-cpu/ops.cpp, src/llama-graph.h.
++static int64_t nemochonk_preselect_cap_env(void) {
++    static const int64_t cap = [] {
++        const char * e = getenv("LLAMA_PRESELECT_CAP");
++        const int64_t v = (e != nullptr) ? (int64_t) atoll(e) : 4096;
++        return v >= 1 ? v : 4096;
++    }();
++    return cap;
++}
++
+ struct llama_context_params common_context_params_to_llama(const common_params & params) {
+     auto cparams = llama_context_default_params();
+ 
+@@ -2497,7 +2510,7 @@
+                 have_part = true;
+             }
+             if (have_part && have_full) {
+-                constexpr int64_t CAP = 4096; // nemochonk_preselect op, see ggml-cuda/internal-ops.cu
++                const int64_t CAP = nemochonk_preselect_cap_env(); // LLAMA_PRESELECT_CAP env, default 4096; nemochonk_preselect op, see ggml-cuda/internal-ops.cu
+                 constexpr float L_OFF = 3.0f; // op guarantee distance (NEMOCHONK_PRESELECT_L_OFF): every row with exact >= exact.max() - L_OFF is collected
+                 size_t mismatches = 0, compared = 0, missing = 0, required = 0;
+                 double maxdiff = 0.0;
+diff -ruN '--exclude=*.orig' /tmp/prework/ggml/src/ggml-cpu/ops.cpp /home/pav/opt/nemochonk/reveries/bench/work/dev/src/ggml/src/ggml-cpu/ops.cpp
+--- a/ggml/src/ggml-cpu/ops.cpp	2027-01-01 14:01:50.536145990 +0200
++++ b/ggml/src/ggml-cpu/ops.cpp	2027-01-01 13:23:22.540697004 +0200
+@@ -12470,10 +12470,22 @@
+ // ggml-cuda/internal-ops.cu follows tools/preselect-bench/cand_bench.cpp; this one follows
+ // tools/preselect-bench/rough_candidates.cpp (the CPU reference the candidate dumps are made with).
+ //   src: codes I8 [1536, 262144], scales F32 [262144], sigma F32 [262144], x F32 [3072, n_tokens] (unrotated)
+-//   dst: I32 [4097, n_tokens]: [0,t] = collected count (may exceed CAP), [1..CAP,t] = row ids, padded with 0
++//   dst: I32 [CAP+1, n_tokens] (CAP = LLAMA_PRESELECT_CAP env, default 4096): [0,t] = collected count (may exceed CAP), [1..CAP,t] = row ids, padded with 0
+ #define GGML_NEMOCHONK_PRESELECT_ROWS 262144
+ #define GGML_NEMOCHONK_PRESELECT_COLS 3072
+-#define GGML_NEMOCHONK_PRESELECT_CAP   4096
++#define GGML_NEMOCHONK_PRESELECT_CAP_DEFAULT 4096 // LLAMA_PRESELECT_CAP env overrides (reader below)
++// LLAMA_PRESELECT_CAP: candidate-list capacity (CAP) of the nemochonk_preselect op,
++// env-configurable, default 4096 (design: tools/PRESELECT-FALLBACK-DESIGN.md COST FINDING).
++// Host-side only (this is the CPU reference). Read once (magic static). Keep in sync with the
++// copies in ggml-cuda/internal-ops.cu, src/llama-graph.h, common/common.cpp.
++static inline int64_t ggml_nemochonk_preselect_cap_env(void) {
++    static const int64_t cap = [] {
++        const char * e = getenv("LLAMA_PRESELECT_CAP");
++        const int64_t v = (e != nullptr) ? (int64_t) atoll(e) : GGML_NEMOCHONK_PRESELECT_CAP_DEFAULT;
++        return v >= 1 ? v : GGML_NEMOCHONK_PRESELECT_CAP_DEFAULT;
++    }();
++    return cap;
++}
+ 
+ static inline uint32_t ggml_nemochonk_m5_sign(uint32_t i) {
+     i *= 0x9e3779b1u; i ^= i >> 15; i *= 0x85ebca77u; i ^= i >> 13;
+@@ -12518,12 +12530,13 @@
+         x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+     GGML_ASSERT(codes->ne[0] == GGML_NEMOCHONK_PRESELECT_COLS/2 && codes->ne[1] == GGML_NEMOCHONK_PRESELECT_ROWS);
+     GGML_ASSERT(scales->ne[0] == GGML_NEMOCHONK_PRESELECT_ROWS && sigma->ne[0] == GGML_NEMOCHONK_PRESELECT_ROWS);
+-    GGML_ASSERT(x->ne[0] == GGML_NEMOCHONK_PRESELECT_COLS && dst->ne[0] == GGML_NEMOCHONK_PRESELECT_CAP + 1 &&
++    GGML_ASSERT(x->ne[0] == GGML_NEMOCHONK_PRESELECT_COLS && dst->ne[0] == ggml_nemochonk_preselect_cap_env() + 1 &&
+         dst->ne[1] == x->ne[1]);
+     GGML_ASSERT(ggml_is_contiguous(codes) && ggml_is_contiguous(scales) && ggml_is_contiguous(sigma) &&
+         ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+ 
+-    const int ROWS = GGML_NEMOCHONK_PRESELECT_ROWS, COLS = GGML_NEMOCHONK_PRESELECT_COLS, CAP = GGML_NEMOCHONK_PRESELECT_CAP;
++    const int ROWS = GGML_NEMOCHONK_PRESELECT_ROWS, COLS = GGML_NEMOCHONK_PRESELECT_COLS,
++        CAP = (int) ggml_nemochonk_preselect_cap_env();
+     const int n_tokens = (int) x->ne[1];
+     const uint8_t * codes_d  = (const uint8_t *) codes->data;
+     const float   * scales_d = (const float *) scales->data;
+diff -ruN '--exclude=*.orig' /tmp/prework/ggml/src/ggml-cuda/internal-ops.cu /home/pav/opt/nemochonk/reveries/bench/work/dev/src/ggml/src/ggml-cuda/internal-ops.cu
+--- a/ggml/src/ggml-cuda/internal-ops.cu	2027-01-01 14:01:50.537362807 +0200
++++ b/ggml/src/ggml-cuda/internal-ops.cu	2027-01-01 13:23:22.502478421 +0200
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <thread>
+ 
+ #if defined(__x86_64__) || defined(_M_X64)
+@@ -1129,13 +1130,27 @@
+ // dumps cand_ref_m5.bin), the turn of x is the copy_builder.cpp turn_row and the norm is the
+ // rough_candidates.cpp float norm of the turned vector.
+ //   src: codes I8 [1536, 262144], scales F32 [262144], sigma F32 [262144], x F32 [3072, n_tokens] (unrotated)
+-//   dst: I32 [4097, n_tokens]: [0,t] = collected count (may exceed CAP), [1..CAP,t] = row ids, padded with 0
++//   dst: I32 [CAP+1, n_tokens] (CAP = LLAMA_PRESELECT_CAP env, default 4096): [0,t] = collected count (may exceed CAP), [1..CAP,t] = row ids, padded with 0
+ // All launch sizes are fixed per op shape (n_tokens is part of the shape); the workspace is the
+ // per-stream buffer of the backend context, allocated on first use, never per call (replay-recordable).
+ #define NEMOCHONK_PRESELECT_ROWS 262144
+ #define NEMOCHONK_PRESELECT_COLS 3072
+-#define NEMOCHONK_PRESELECT_CAP   4096
++#define NEMOCHONK_PRESELECT_CAP_DEFAULT 4096 // LLAMA_PRESELECT_CAP env overrides (reader below)
+ #define NEMOCHONK_PRESELECT_NBLK 1024
++// LLAMA_PRESELECT_CAP: candidate-list capacity (CAP) of the nemochonk_preselect op,
++// env-configurable, default 4096 (design: tools/PRESELECT-FALLBACK-DESIGN.md COST FINDING -
++// the 2-bit copy's observed max list is 24,931, so 32768 covers it with headroom; the CPU
++// fallback must stay a rare safety net). Host-side only: device kernels receive CAP as a
++// kernel argument. Read once (magic static). Keep in sync with the copies in
++// ggml-cpu/ops.cpp, src/llama-graph.h, common/common.cpp.
++static inline int64_t nemochonk_preselect_cap_env(void) {
++    static const int64_t cap = [] {
++        const char * e = getenv("LLAMA_PRESELECT_CAP");
++        const int64_t v = (e != nullptr) ? (int64_t) atoll(e) : NEMOCHONK_PRESELECT_CAP_DEFAULT;
++        return v >= 1 ? v : NEMOCHONK_PRESELECT_CAP_DEFAULT;
++    }();
++    return cap;
++}
+ #define NEMOCHONK_PRESELECT_MARGIN 7.0f // captain review point 2: margin 7 default (was 5.0); keep in sync with ggml-cpu/ops.cpp
+ #define NEMOCHONK_PRESELECT_L_OFF 3.0f
+ 
+@@ -1257,18 +1272,18 @@
+     if (tid == 0) *best = sh[0];
+ }
+ 
+-// ---- 3. candidate select (cand_bench.cpp select_kernel, fixed cap, atomic count in dst[0]) ----
++// ---- 3. candidate select (cand_bench.cpp select_kernel, cap passed as argument, atomic count in dst[0]) ----
+ __global__ void nemochonk_preselect_select(const float * __restrict__ rough,
+                                            const float * __restrict__ sigma,
+                                            const float * __restrict__ best,
+                                            const float * __restrict__ margin_nx, // margin*||xt|| of this token
+-                                           int32_t * __restrict__ out) {         // [CAP+1] of this token
++                                           int32_t * __restrict__ out, int cap) { // [cap+1] of this token
+     const float thr = *best - NEMOCHONK_PRESELECT_L_OFF;
+     const float mnx = *margin_nx;
+     for (int r = blockIdx.x*256 + threadIdx.x; r < NEMOCHONK_PRESELECT_ROWS; r += NEMOCHONK_PRESELECT_NBLK*256) {
+         if (rough[r] + mnx*sigma[r] >= thr) {
+             const uint32_t pos = atomicAdd((uint32_t *) out, 1u);
+-            if (pos < NEMOCHONK_PRESELECT_CAP) out[1 + pos] = (int32_t) r;
++            if (pos < (uint32_t) cap) out[1 + pos] = (int32_t) r;
+         }
+     }
+ }
+@@ -1285,7 +1300,7 @@
+         sigma->type == GGML_TYPE_F32 && sigma->ne[0] == NEMOCHONK_PRESELECT_ROWS && ggml_is_contiguous(sigma) &&
+         x->type == GGML_TYPE_F32 && x->ne[0] == NEMOCHONK_PRESELECT_COLS && x->ne[1] >= 1 &&
+         x->ne[2]*x->ne[3] == 1 && ggml_is_contiguous(x) &&
+-        op->type == GGML_TYPE_I32 && op->ne[0] == NEMOCHONK_PRESELECT_CAP + 1 && op->ne[1] == x->ne[1] &&
++        op->type == GGML_TYPE_I32 && op->ne[0] == nemochonk_preselect_cap_env() + 1 && op->ne[1] == x->ne[1] &&
+         ggml_is_contiguous(op);
+ }
+ 
+@@ -1295,6 +1310,7 @@
+     const ggml_tensor * sigma  = dst->src[2];
+     const ggml_tensor * x      = dst->src[3];
+     const int n_tokens = (int) x->ne[1];
++    const int64_t CAP = nemochonk_preselect_cap_env(); // LLAMA_PRESELECT_CAP, default 4096
+ 
+     float * ws = (float *) ctx.preselect_workspace(n_tokens);
+     float * rough   = ws;
+@@ -1306,8 +1322,8 @@
+     cudaStream_t stream = ctx.stream();
+     int32_t * dst_d = (int32_t *) dst->data;
+ 
+-    nemochonk_preselect_init<<<(n_tokens*(NEMOCHONK_PRESELECT_CAP + 1) + 255)/256, 256, 0, stream>>>(
+-        dst_d, (int64_t) n_tokens*(NEMOCHONK_PRESELECT_CAP + 1));
++    nemochonk_preselect_init<<<(n_tokens*(CAP + 1) + 255)/256, 256, 0, stream>>>(
++        dst_d, (int64_t) n_tokens*(CAP + 1));
+     nemochonk_preselect_turn<<<n_tokens, 256, 0, stream>>>((const float *) x->data, xt);
+     nemochonk_preselect_norm<<<n_tokens, 32, 0, stream>>>(xt, margin_nx);
+     for (int t = 0; t < n_tokens; t++) {
+@@ -1316,7 +1332,7 @@
+         nemochonk_preselect_reduce_max_1<<<NEMOCHONK_PRESELECT_NBLK, 256, 0, stream>>>(rough, partial);
+         nemochonk_preselect_reduce_max_2<<<1, NEMOCHONK_PRESELECT_NBLK, 0, stream>>>(partial, best);
+         nemochonk_preselect_select<<<NEMOCHONK_PRESELECT_NBLK, 256, 0, stream>>>(
+-            rough, (const float *) sigma->data, best, margin_nx + t, dst_d + (size_t) t*(NEMOCHONK_PRESELECT_CAP + 1));
++            rough, (const float *) sigma->data, best, margin_nx + t, dst_d + (size_t) t*(CAP + 1), (int) CAP);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff -ruN '--exclude=*.orig' /tmp/prework/src/llama-context.cpp /home/pav/opt/nemochonk/reveries/bench/work/dev/src/src/llama-context.cpp
+--- a/src/llama-context.cpp	2027-01-01 14:01:50.541596954 +0200
++++ b/src/llama-context.cpp	2027-01-01 13:23:22.565704433 +0200
+@@ -18,6 +18,15 @@
+ #include "llama.h"
+ #include "../ggml/src/ggml-fitq.h"
+ 
++// B5 M3a-fallback: CPU kernels for the host full-layer recompute (exported from
++// libggml-cpu; declared here because the ggml-cpu internal headers are not on the
++// llama target's include path)
++extern "C" {
++void quantize_row_q8_0(const float * x, void * y, int64_t k);
++void ggml_vec_dot_q8_0_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
++void ggml_cpu_fitq_rows(enum ggml_type type, const void * w, int64_t n_cols, int64_t r0, int64_t r1, int n, const void * const * x, float * const * y);
++}
++
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+@@ -123,6 +132,125 @@
+     });
+ }
+ 
++// B5 M3a-fallback: host-readable data of a tensor. Mapped/host buffers are read in
++// place; anything else is copied D2H once (lazily, on first use) into a cache.
++static const void * llama_fallback_host_data(const llama_model & model, const ggml_tensor * t,
++        std::vector<char> & cache, const ggml_tensor *& cache_of) {
++    if (cache_of != t) {
++        cache_of = t;
++        cache.clear();
++        const bool host_ok = t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer) ||
++            llama_is_mapped(model.get_mappings(), t);
++        if (!host_ok && t->data != nullptr) {
++            cache.resize(ggml_nbytes(t));
++            ggml_backend_tensor_get(t, cache.data(), 0, cache.size());
++        }
++    }
++    return !cache.empty() ? (const void *) cache.data() : t->data;
++}
++
++// B5 M3a-fallback recompute: FULL output-layer logits of one token on the host CPU,
++// replicating the graph's output layer (build_hadamard_input + full mul_mat) with the
++// same CPU kernels the CPU mul_mat path uses (quantize_row_q8_0 + ggml_vec_dot_q8_0_q8_0
++// for Q8_0 weights, ggml_cpu_fitq_rows for FITQ weights). x_row: result_norm hidden
++// state [n_embd]; out_row: full logits [n_vocab].
++static void llama_preselect_fallback_recompute(
++        const llama_model & model,
++        const float * x_row,
++        float * out_row,
++        int64_t n_embd,
++        int64_t n_vocab) {
++    const ggml_tensor * w = model.output;
++    if (w == nullptr || w->data == nullptr) {
++        LLAMA_LOG_WARN("preselect-fallback: output weight has no data, skipping recompute\n");
++        return;
++    }
++    static std::vector<char> w_host;       // lazy one-time D2H copy of the output weight
++    static const ggml_tensor * w_host_of = nullptr;
++    const void * wdata = llama_fallback_host_data(model, w, w_host, w_host_of);
++    if (wdata == nullptr) {
++        LLAMA_LOG_WARN("preselect-fallback: output weight data not readable, skipping recompute\n");
++        return;
++    }
++    // hadamard input transform (build_hadamard_input): optional sign flip, then the
++    // normalized block Hadamard rotation (a matmul with the rotation tensor).
++    std::vector<float> v;
++    const llama_hadamard_transform * ht = nullptr;
++    {
++        const auto it = model.hdmd.rot.find(w);
++        if (it != model.hdmd.rot.end()) ht = &it->second;
++    }
++    if (ht != nullptr && ht->rot != nullptr) {
++        if (ht->perm_rep > 1) {
++            // only the GDN .ssm_out value heads use the tiled permutation; the output
++            // weight never does - guard so a surprise cannot silently compute wrong logits
++            LLAMA_LOG_WARN("preselect-fallback: permuted hadamard input for %s, skipping recompute\n", w->name);
++            return;
++        }
++        static std::vector<char> rot_host;      // lazy D2H copies of the small tables
++        static const ggml_tensor * rot_host_of = nullptr;
++        static std::vector<char> signs_host;
++        static const ggml_tensor * signs_host_of = nullptr;
++        const float * rdata = (const float *) llama_fallback_host_data(model, ht->rot, rot_host, rot_host_of);
++        const float * sdata = nullptr;
++        if (ht->signs != nullptr) {
++            sdata = (const float *) llama_fallback_host_data(model, ht->signs, signs_host, signs_host_of);
++        }
++        const int64_t width = w->ne[0];
++        const int64_t bs = ht->rot->ne[0];
++        if (rdata == nullptr || bs <= 0 || width % bs != 0 || (sdata == nullptr && ht->signs != nullptr)) {
++            LLAMA_LOG_WARN("preselect-fallback: bad hadamard tables for %s, skipping recompute\n", w->name);
++            return;
++        }
++        v.resize(width);
++        for (int64_t i = 0; i < width; ++i) v[i] = sdata != nullptr ? x_row[i]*sdata[i] : x_row[i];
++        std::vector<float> vh(width);
++        for (int64_t b = 0; b < width; b += bs) {          // per block: out = rot @ in
++            for (int64_t i = 0; i < bs; ++i) {
++                const float * rcol = rdata + i*bs;          // rot[k, i] at k + i*bs
++                float acc = 0.0f;
++                for (int64_t k = 0; k < bs; ++k) acc += rcol[k] * v[b + k];
++                vh[b + i] = acc;
++            }
++        }
++        v = std::move(vh);
++    } else {
++        v.assign(x_row, x_row + n_embd);
++    }
++    // full gemv with the same CPU kernels the CPU mul_mat path uses
++    if (w->type == GGML_TYPE_Q8_0) {
++        std::vector<char> q8(ggml_row_size(GGML_TYPE_Q8_0, n_embd));
++        quantize_row_q8_0(v.data(), q8.data(), n_embd);
++        const size_t rsize = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
++        const char * wd = (const char *) wdata;
++        for (int64_t r = 0; r < n_vocab; ++r) {
++            ggml_vec_dot_q8_0_q8_0(n_embd, out_row + r, 0, q8.data(), 0, wd + r*rsize, 0, 1);
++        }
++    } else if (ggml_fitq_code_of(w->type) != nullptr) {
++        std::vector<char> q8(ggml_row_size(GGML_TYPE_Q8_0, n_embd));
++        quantize_row_q8_0(v.data(), q8.data(), n_embd);
++        const void * xs[1] = { q8.data() };
++        float * ys[1] = { out_row };
++        ggml_cpu_fitq_rows(w->type, wdata, n_embd, 0, n_vocab, 1, xs, ys);
++        // FQ rows carry their scale in a separate NAME.scale tensor (ggml-fitq.h);
++        // the CPU mul_mat path applies it as mul_mat_ext's per-row scale
++        static std::vector<char> scale_host;    // lazy D2H copy of the row-scale tensor
++        static const ggml_tensor * scale_host_of = nullptr;
++        const ggml_tensor * scale = model.w_scales.get(w);
++        if (scale != nullptr) {
++            const float * sdata = (const float *) llama_fallback_host_data(model, scale, scale_host, scale_host_of);
++            if (sdata != nullptr && scale->type == GGML_TYPE_F32 && ggml_nelements(scale) == (size_t)n_vocab) {
++                for (int64_t r = 0; r < n_vocab; ++r) out_row[r] *= sdata[r];
++            } else {
++                LLAMA_LOG_WARN("preselect-fallback: bad row-scale tensor for %s, scale not applied\n", w->name);
++            }
++        }
++    } else {
++        LLAMA_LOG_WARN("preselect-fallback: unsupported output weight type %s, skipping recompute\n",
++                ggml_type_name(w->type));
++    }
++}
++
+ // ram-max: the experts in RAM, not those in a mapped file
+ static size_t llama_experts_in_ram(const llama_model & model) {
+     const auto maps = model.get_mappings();
+@@ -2989,6 +3117,35 @@
+                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+             }
++
++            // B5 M3a-fallback (dev-only, opt-in via env LLAMA_PRESELECT_FALLBACK=1): post-eval
++            // overflow fallback. The preselect op's count row (ids row 0) > CAP means more
++            // than CAP rows qualified and the excess was dropped silently; recompute those
++            // tokens' FULL output-layer logits on the host CPU from the kept hidden state
++            // (result_norm) and patch the logits rows before sampling. Post-eval host access,
++            // so it works with replay=on (unlike the check mode's per-node cb_eval). Inert
++            // unless the env is set: no extra copies, no extra sync.
++            if (getenv("LLAMA_PRESELECT_FALLBACK") != nullptr && res->get_preselect_ids() != nullptr && n_outputs > 0) {
++                ggml_backend_sched_synchronize(sched.get()); // complete the logits copy above
++                ggml_tensor * t_ids = res->get_preselect_ids();
++                ggml_tensor * t_h   = res->get_embd(); // result_norm: output-layer input [n_embd, n_outputs]
++                if (t_ids->type == GGML_TYPE_I32 && t_ids->ne[1] == n_outputs &&
++                        t_h != nullptr && t_h->ne[1] == n_outputs && t_h->type == GGML_TYPE_F32) {
++                    const int64_t CAP = t_ids->ne[0] - 1; // CAP+1 rows; CAP = LLAMA_PRESELECT_CAP env (default 4096)
++                    std::vector<int32_t> ids_host(ggml_nelements(t_ids));
++                    ggml_backend_tensor_get(t_ids, ids_host.data(), 0, ggml_nbytes(t_ids));
++                    std::vector<float> h_host((size_t)n_outputs*t_h->ne[0]);
++                    ggml_backend_tensor_get(t_h, h_host.data(), 0, h_host.size()*sizeof(float));
++                    for (int64_t tok = 0; tok < n_outputs; ++tok) {
++                        if (ids_host[tok*(CAP+1)] > CAP) { // count row: more than CAP rows qualified
++                            llama_preselect_fallback_recompute(model,
++                                    h_host.data() + tok*t_h->ne[0],
++                                    logits.data + (size_t)(n_outputs_prev + tok)*n_vocab,
++                                    t_h->ne[0], n_vocab);
++                        }
++                    }
++                }
++            }
+         }
+ 
+         // extract embeddings
+diff -ruN '--exclude=*.orig' /tmp/prework/src/llama-graph.cpp /home/pav/opt/nemochonk/reveries/bench/work/dev/src/src/llama-graph.cpp
+--- a/src/llama-graph.cpp	2027-01-01 14:01:50.537667249 +0200
++++ b/src/llama-graph.cpp	2027-01-01 13:23:13.539386954 +0200
+@@ -2003,7 +2003,7 @@
+           ggml_tensor * ids) const {
+     const int64_t n_vocab = model.vocab.n_tokens();
+     const int64_t n_out   = cur->ne[1];
+-    constexpr int64_t CAP = 4096; // see nemochonk_preselect in ggml-cuda/internal-ops.cu
++    const int64_t CAP = nemochonk_preselect_cap_env(); // LLAMA_PRESELECT_CAP env, default 4096; see ggml-cuda/internal-ops.cu
+     if (w != model.output || w->ne[1] != n_vocab || ggml_n_dims(w) != 2 ||
+             ggml_n_dims(cur) > 2 || n_out < 1 || n_out > 4 || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+             ids->ne[0] != CAP + 1 || ids->ne[1] != n_out ||
+diff -ruN '--exclude=*.orig' /tmp/prework/src/llama-graph.h /home/pav/opt/nemochonk/reveries/bench/work/dev/src/src/llama-graph.h
+--- a/src/llama-graph.h	2027-01-01 14:01:50.538071869 +0200
++++ b/src/llama-graph.h	2027-01-01 13:23:11.499104046 +0200
+@@ -28,6 +28,21 @@
+ 
+ struct llama_memory_context_i;
+ 
++// LLAMA_PRESELECT_CAP: candidate-list capacity (CAP) of the nemochonk_preselect op,
++// env-configurable, default 4096 (design: tools/PRESELECT-FALLBACK-DESIGN.md COST FINDING -
++// the 2-bit copy's observed max list is 24,931, so 32768 covers it with headroom; the CPU
++// fallback must stay a rare safety net). Host-side only: device kernels receive CAP as a
++// kernel argument. Read once (magic static). Keep in sync with the copies in
++// ggml-cuda/internal-ops.cu, ggml-cpu/ops.cpp, common/common.cpp.
++static inline int64_t nemochonk_preselect_cap_env(void) {
++    static const int64_t cap = [] {
++        const char * e = getenv("LLAMA_PRESELECT_CAP");
++        const int64_t v = (e != nullptr) ? (int64_t) atoll(e) : 4096;
++        return v >= 1 ? v : 4096;
++    }();
++    return cap;
++}
++
+ class llama_kv_cache_context;
+ class llama_kv_cache_dsa_context;
+ class llama_kv_cache_dsa_iswa_context;
+@@ -1121,6 +1136,7 @@
+     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+     ggml_tensor * get_embd_span()   const { return t_embd_span; }
+     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
++    ggml_tensor * get_preselect_ids() const { return t_preselect_ids; }
+ 
+     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
+ 
+@@ -1163,6 +1179,7 @@
+     ggml_tensor * t_embd_pooled = nullptr;
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
++    ggml_tensor * t_preselect_ids = nullptr; // nemochonk preselect op output: I32 [CAP+1, n_out], count in row 0
+ 
+     std::vector<ggml_tensor *> t_layer_inp;
+ 
+@@ -1341,7 +1358,8 @@
+ 
+     // the scores of the preselect candidate rows, the others are -inf; row 0 is always exact.
+     // ids is the nemochonk_preselect op output (I32 [CAP+1, n_out], the collected count in row 0,
+-    // the candidate row ids in rows 1..CAP, padding 0); CAP = 4096, see ggml-cuda/internal-ops.cu.
++    // the candidate row ids in rows 1..CAP, padding 0); CAP = LLAMA_PRESELECT_CAP env (default
++    // 4096), see nemochonk_preselect_cap_env() above and ggml-cuda/internal-ops.cu.
+     // nullptr if the guards do not hold (see build_output_part) or w is not Q8_0.
+     ggml_tensor * build_output_preselect(
+               ggml_tensor * w,
+diff -ruN '--exclude=*.orig' /tmp/prework/src/models/nemochonk.cpp /home/pav/opt/nemochonk/reveries/bench/work/dev/src/src/models/nemochonk.cpp
+--- a/src/models/nemochonk.cpp	2027-01-01 14:01:50.533362809 +0200
++++ b/src/models/nemochonk.cpp	2027-01-01 13:23:13.589681420 +0200
+@@ -264,8 +264,9 @@
+         // tensor: one transform, shared by the op and the rescore.
+         ggml_tensor * cur_mm = build_hadamard_input(model.output, x);
+         ggml_tensor * args[4] = { model.preselect_codes, model.preselect_scales, model.preselect_sigma, cur_mm };
+-        ggml_tensor * ids = ggml_custom_4d(ctx0, GGML_TYPE_I32, 4097, x->ne[1], 1, 1, args, 4, nullptr, 1,
+-                                           (void *) "ggml_internal_nemochonk_preselect"); // 4097 = CAP+1
++        ggml_tensor * ids = ggml_custom_4d(ctx0, GGML_TYPE_I32, nemochonk_preselect_cap_env() + 1, x->ne[1], 1, 1, args, 4, nullptr, 1,
++                                           (void *) "ggml_internal_nemochonk_preselect"); // CAP+1 rows, CAP = LLAMA_PRESELECT_CAP (default 4096)
++        res->t_preselect_ids = ids; // B5 M3a-fallback: host-side overflow detection (count row 0)
+         logits = build_output_preselect(model.output, x, ids);
+         if (logits != nullptr && getenv("LLAMA_PRESELECT_CHECK") != nullptr) {
+             ggml_tensor * full = build_lora_mm(model.output, x);
