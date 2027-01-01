@@ -1,6 +1,6 @@
 # Making reveries faster on an RX 9060 XT
 
-Updated 2026-12-31 with the PC's results up to that day, for reveries `0896688` (llama.cpp b13449). It replaces a first version from 2026-12-24.
+Updated 2027-01-01 with the PC's results up to that day, for reveries `0896688` (llama.cpp b13449). It replaces a first version from 2026-12-24.
 
 For: RX 9060 XT 16 GB (gfx1200), Ryzen 9 5900X, DDR4-3000 (80 or 96 GB), PCIe 4.0, Linux with ROCm. Model: Mistral 5 Nano with 8-bit fixed weights and MXFP4 experts. "Fixed weights" are the ones that every word needs; the experts are paged.
 
@@ -10,7 +10,7 @@ It combines four things: what we learned while speeding up the same model on an 
 
 | Mark | Meaning |
 |---|---|
-| [card] | measured on this RX 9060 XT: pull requests 30 and 31, and the PC's log up to 2026-12-31 (branch `preselect-m3a`, commit `dff0ca5`) |
+| [card] | measured on this RX 9060 XT: pull requests 30 and 31, and the PC's log up to 2027-01-01 (branch `preselect-m3a`, commit `4a2cc97`) |
 | [Mac] | we measured it on the M5 Pro |
 | [author] | from the reveries author: README, issues, commits, or the older report ("step 28" is a step there) |
 | [code] | read in the source |
@@ -48,11 +48,11 @@ It combines four things: what we learned while speeding up the same model on an 
 
 | # | Work | Helps | Possible gain | Changes the text? |
 |---:|---|---|---|---|
-| 1 | **5-bit FITQ file with the draft head, cache size left open** (3, 5.8) | writing | **62.9 tok/s at 8K, 65.8 at 32K** [card], against 44.0 with 8 bits and no draft head. Still open: the 310 questions in `task-test/`, then code reviews | a little, test it |
-| 2 | **Compare versions in the Docker image** (8) | every test | the PC's native build uses ROCm 7.15 and writes 10–11% slower [card] | no |
-| 3 | **Misses of the first expert layers** (6.1) | writing | unknown, measure the wait first | no |
-| 4 | Delta net: test the patch's quality (5.2) | reading | +6.7% [card] | last bits |
-| 5 | Short turns in long chats, and a plan that knows the link speed (6.2) | agent chats | unknown | no |
+| 1 | **FITQ with 4 bits against 5 bits, both with the draft head, cache size left open** (3, 5.8) | writing | 4 bits wrote 11% faster in a test with short prompts: 61.9 against 55.7 tok/s [card]. Not measured with long prompts. 5 bits reached **62.9 tok/s at 8K and 65.8 at 32K** [card], against 44.0 with 8 bits and no draft head | a little; both files passed the 310 questions |
+| 2 | **Code reviews with 4, 5 and 8 bits** (7) | the choice of the file | on the Mac they showed losses that other tasks didn't show | no |
+| 3 | **Compare versions in the Docker image** (8) | every test | the PC's native build uses ROCm 7.15 and writes 10–11% slower [card] | no |
+| 4 | **Misses of the first expert layers** (6.1) | writing | unknown, measure the wait first | no |
+| 5 | Turns of 256 to 2,048 tokens in long chats, and a plan that knows the link speed (6.2) | agent chats | unknown | no |
 | 6 | Expert product for prompts (5.3) | reading | the largest room on paper, hard to reach | last bits |
 | 7 | 3-bit experts, as an experiment (5.8) | both | unproven, costs accuracy | yes |
 
@@ -60,7 +60,10 @@ It combines four things: what we learned while speeding up the same model on an 
 
 | Work | Result |
 |---|---|
-| Preselection for the output layer (5.5) | correct, but it only pays with 8-bit weights and no draft head: +4.3%. No gain with FITQ or with drafts |
+| Both FITQ files on 310 questions, two rounds (5.8) | passed; only the fact questions alone are unclear |
+| Our delta net patch (5.2) | passed the quality test and works with `replay`. Reading +6.7%, writing +2 to 3%: keep it |
+| Cache size left open with the draft head (3) | two layers ahead, reading only 5–8% slower than without the draft head |
+| Preselection for the output layer (5.5) | correct, but it only pays with 8-bit weights and no draft head: +4.3%. No gain with FITQ or with drafts. **Don't build the 2-bit version** |
 | Skipping zero inputs (5.4) | +1.1% for about 250 MiB, and the texts change: dropped |
 | llama.cpp's block kernel for the delta net (5.2) | 3–15% slower with Nano's 24 heads: dropped |
 | Copying whole layers for short turns (6.2) | nearly doubles the wait: dropped |
@@ -96,6 +99,8 @@ A word took 24.6 ms at 40.6 tok/s in the first test, and 22.7 ms at 44.0 with `0
 | Writing, draft head | 79.1 | 53.8 at 8K, 55.9 at 32K, 49.2 at 89K [card] |
 | Writing, FITQ file | 91.2 | 56.6 with 5 bits, 65.2 with 4 [card] |
 | Writing, FITQ 5 bits and draft head | | 62.9 at 8K, 65.8 at 32K, 57.8 at 89K [card] |
+| Writing, FITQ 4 bits and draft head | | 61.9, against 55.7 with 5 bits in the same test with short prompts [card] |
+| Reading, FITQ 5 bits, at 8K / 32K / 64K | | 1,359 / 1,355 / 1,331; with the draft head 1,252 / 1,281 / 1,258 [card] |
 | Reading at 64K, no draft head | 2,662 tok/s | 1,392 [card], native build |
 | Reading at 64K, draft head | 2,364 | 1,315–1,345 in the tests with 32K and 128K [card], native build |
 
@@ -158,7 +163,7 @@ Both numbers should be about the same. If the second one is 256 MB, switch on "A
 | Resizable BAR is on, and it still crashes | open an issue. The author asked for exactly that |
 | Resizable BAR can't be switched on | use `replay=off`. Our change from pull request 31 was faster (40.6 against 36.0 tok/s on ROCm 7.2.1 [card]) and still applies. But it only helps if you also remove the new stop in `common/io-engine.cpp` (`common_io_engine_rebar`) |
 
-**This is probably settled:** the image of the unmodified `0896688` runs on the PC and writes 44.0 tok/s [card]. By its code it would have stopped without Resizable BAR. Check once that its start log shows `replay` on, then drop our change.
+**This is settled:** the image of the unmodified `0896688` runs on the PC and writes 44.0 tok/s [card]. By its code it would have stopped without Resizable BAR. `replay` works there, too: in the image with our delta net patch, writing is 11% faster than with `replay=off` [card]. Drop our change.
 
 **Stay on ROCm 7.2.1**, the version in the image. On 7.15 `replay` brought nothing: 36.7 against 36.4 [card]. That was with our change that keeps the commands in RAM. **The PC's native build uses 7.15, too,** and writes 10–11% slower than the image (39.0 against 43.3–44.0). That's about the same gap as in our first test (36.7 against 40.6), and `replay` brings nothing there either: 38.98 with it, 38.78 without [card]. So build test versions with 7.2.1.
 
@@ -207,10 +212,16 @@ docker compose down && docker compose run --rm --build test
 
   [card, native build, medians of three prompts; the tests ran on different days]
 
-  **Expect about the second row from an open size in this test:** the engine would pick about 3,800 MiB [calc], and 3,584 read as fast as 4,096 [card]. Why the earlier test did better isn't clear.
+  **With an open size it works** [card, Docker image, 5-bit FITQ file, 262,144 tokens of context, medians of three prompts]. The engine copied two layers ahead in every case:
 
-  **The reason to leave it open is that the right size depends on the context, the draft head and the fixed weights.** 4,096 MiB only suits the short context of that test. At 262,144 tokens the author's card picked 2,777 MiB by itself, with two layers. A set size of up to about 3,160 would fit there [calc], so 4,096 would bring back the slow way. If a comparison needs a set size, start exactly that setup once without it and take the number from the line `same as:`.
-- **Give the draft head batches of 512** if you start the server by hand: `--spec-draft-n-ubatch 512`, as `compose.yml` does. The real default is the batch size of the model, 4,096 [code]. That needs more graphics memory and was slower with the cache set to 4,096 MiB [card].
+  | Setup | Cache the engine picks | Reading at 8K / 32K / 64K | Against no draft head |
+  |---|---:|---:|---:|
+  | no draft head | 6,915 MiB | 1,359 / 1,355 / 1,331 tok/s | |
+  | draft head, batches of 512 | 4,624 | 1,252 / 1,281 / 1,258 | −7.9 / −5.4 / −5.5% |
+  | draft head, batches of 4,096 | 4,090 | 1,262 / 1,295 / 1,272 | −7.2 / −4.4 / −4.4% |
+
+  **The right size depends on the context, the draft head and the fixed weights,** so don't carry a number over from another setup. With 8-bit weights and the same context, the author's card picked 2,777 MiB with the draft head. Our upper limit of about 3,160 MiB in earlier versions of this guide was calculated for that case and doesn't hold for the 5-bit file. If a comparison needs a set size, start exactly that setup once without it and take the number from the line `same as:`.
+- **Set the draft head's batch size yourself** if you start the server without `compose.yml`. The default is the batch size of the model, 4,096 [code]; `compose.yml` sets 512 (`--spec-draft-n-ubatch 512`). With an open cache size it hardly matters: 4,096 reads about 1% faster, 512 writes 1–2% faster [card]. Stay with 512, it leaves more room for the cache. With the cache set to 4,096 MiB, the large batches were slower [card].
 - **Measure once with and once without the draft head.** It takes about 2.4 GiB from the expert cache: 2,777 instead of 5,209 MiB on the author's card. That's about 760 experts, and each miss costs you twice as much.
 
 ### Check the machine
@@ -312,7 +323,7 @@ Save these for the untouched build, three starts each:
 
 Nano updates its state three times per token, with 128 rows and **64** columns. llama.cpp pads this to 128 columns and treats every update as a token of its own, each with a decay and an output that nobody uses. That is still so in `0896688` [code].
 
-**Our patch fixes this, and it works on your card:** reading +6.7%, writing +2.5% in the mode "skip" [card]. The current version is `delta-net/delta-net.patch`, the same as in our pull request 30. It applies to `0896688`, and by its code `replay` can record its kernels. `GUIDE.md` in that folder has all the steps.
+**Our patch fixes this, and it works on your card:** reading +6.7%, writing +2.5% in the mode "skip" [card]. The current version is `delta-net/delta-net.patch`, the same as in our pull request 30. It applies to `0896688`, and `replay` records its kernels [card]. `GUIDE.md` in that folder has all the steps.
 
 **Is the patch the best way? Yes, as far as we know.** llama.cpp also has a kernel that takes 16 updates at once on the matrix cores. We expected it to read faster. The PC tested it on the unmodified engine with `block-kernel.diff` [card]:
 
@@ -323,7 +334,9 @@ Nano updates its state three times per token, with 128 rows and **64** columns. 
 
 Its results were correct. It also needs the full state of 128 columns, twice what our patch computes. **So stop working on it for Nano.**
 
-**Still open: the quality of the patch.** The first test used 9,000 words with a perplexity of 1.05. The model predicts such a text almost perfectly, so it can hardly show a loss. Use normal text (section 7).
+**The quality test is passed** [card]. On 72,000 tokens with a perplexity of 14, the mode "skip" costs 0.0002 nats per token (range: −0.0011 to +0.0016, limit 0.005).
+
+**What it brings with the fastest setup** (5-bit file and draft head) [card, medians of three prompts]: writing 62.9 → 64.4 tok/s at 8K, 65.8 → 67.2 at 32K and 57.8 → 59.5 at 89K, so 2 to 3%.
 
 **The author won't merge the patch as it is,** for three reasons: it changes how a chat's state is stored, also with `--io-engine genesis`; with Vulkan these layers would run on the CPU; and the repository should have no files for a single card.
 
@@ -401,10 +414,10 @@ Experts are about 16% of the bytes per word. They still use llama.cpp's own kern
 - **The code is right now.** The check mode also finds missing words: none among 25,685 rows that had to be there, in 10,373 positions. The margin is 7, the sampler check follows the order of the samplers, and the copy is made while loading, in 7–9 s.
 - **With llama.cpp's default top-p of 0.95 it stays off.** It needs temperature 0, or top-p 1.0 with min-p of at least 0.05.
 - **The engine's memory plan doesn't count the copy** (about 390 MiB) [card]. It comes out of the reserve, which is 1 GiB, or 640 MiB if you set the cache size yourself [code]. Fix that before anyone else uses it.
-- **A 2-bit copy could bring about 3.5% with a 5-bit file and no draft head** [calc]. With the Mac's rounding no word was missing, but 20 of 512 lists were longer than 4,096 rows (Mac: 33 of 9,033). So it needs the full layer as a fallback.
-- **The fallback doesn't need a rollback of the chat's cache,** as the PC's report assumes. Keep the input of the output layer and run only that layer again. The PC's log lists this as its third option.
+- **The full layer as a fallback works** [card], in the PC's own build and switched off by default. Forced on for every word, it gave the same text as the full layer, with 8 bits and with FITQ, in one test text each. Without it, the text came out different or broken. The chat's cache needs no rollback.
+- **But it runs on the CPU and takes 1.67 s per word** [card]. With a 2-bit copy, 20 of 512 lists were too long, so it would cost about 65 ms per word on average [calc]. A longer list of 32,768 rows would avoid that. The code for it exists but is untested.
 
-**I'd stop here.** The remaining gain is small, and the draft head brings more.
+**Stop here, and don't build the 2-bit copy.** It could bring about 3.5% with a 5-bit file and no draft head [calc]. The draft head brings 13 to 29% with the same file [card], and with it the preselection saves nothing.
 
 **What to watch**
 
@@ -467,13 +480,22 @@ The Mac code is in `mac-output-head-shortlist.txt`, with the rotation, the round
 [author, issue 5]
 
 - **On your card** [card]: writing 44.0 → 56.6 tok/s with 5 bits and 65.2 with 4 bits. Reading stays the same. With 4 bits the cache misses 10% instead of 15% of the experts.
-- **Accuracy on 614,000 tokens** [card]: +0.0010 nats per word with 5 bits, +0.0028 with 4 bits. Both pass our limit of 0.005. That says little about tasks, so test code reviews and short questions about facts before you keep a file.
+- **Accuracy on 614,000 tokens** [card]: +0.0010 nats per word with 5 bits, +0.0028 with 4 bits. Both pass our limit of 0.005.
+- **310 questions, two rounds, no draft head** [card]:
+
+  | File | Right, of 620 | Loss against 8 bits (95% range) | Writing |
+  |---|---:|---:|---:|
+  | 8 bits | 460 | | 42.1 tok/s |
+  | FITQ, 5 bits | 450 | 1.6 points (−0.3 to 3.7) | 53.8 |
+  | FITQ, 4 bits | 456 | 0.6 points (−1.6 to 2.7) | 59.1 |
+
+  **By the rule in `task-test/`, both are good enough.** The difference between 5 and 4 bits is noise. The 100 fact questions alone are unclear for both, with an upper end of 6.0 and 5.5 points. So for facts, keep the larger file until the code reviews are done.
 - **On the Mac, plain rounding failed our accuracy rule, and that includes 6 bits.** Plain 6 bits missed it narrowly (+0.0039 nats per word, upper end 0.0056, limit 0.005). It passed with five kinds of sensitive matrices left in 8 bits. Plain 5 bits missed it too. Values chosen to fit the model's real inputs passed with 5 bits (+0.0029).
-- **4 bits on the Mac, test still running** [Mac]: our own 4-bit rounding misses the accuracy rule (+0.0084). On six finished task sets it is 0.3 points behind the 5-bit file, with a range from 2.6 ahead to 3.3 behind, so no loss shows. Code reviews are the weak spot: 21% of the known defects instead of 26%, after one round (range: 4 points ahead to 14 behind). FITQ with 4 bits lost only a third as much per word on the PC's texts, so it deserves the task test.
+- **4 bits on the Mac, as of 2026-12-31, when the test was still running** [Mac]: our own 4-bit rounding misses the accuracy rule (+0.0084). On six finished task sets it is 0.3 points behind the 5-bit file, with a range from 2.6 ahead to 3.3 behind, so no loss shows. Code reviews are the weak spot: 21% of the known defects instead of 26%, after one round (range: 4 points ahead to 14 behind). FITQ with 4 bits lost only a third as much per word on the PC's texts, and it passed the 310 questions there.
 - **So go for FITQ, and treat `q6` as a quick speed test.** Don't assume that `q6` is the safe choice. We rounded from the 8-bit file, so reveries' `q6` can differ. It has to pass the same test.
 - **`q6` reads 16% slower** for the author, and about 3% slower on your card, where it writes about 13% faster [card].
 - **How to make the file:** `llama-fitq`, see the README. It took about an hour and a half for both files on the PC [card]. Give it texts like the ones you work with, about 80,000 tokens, and keep other texts for the test.
-- **Test it on tasks, too** (section 7), before you keep it.
+- **Code reviews are still open** (section 7). Do them before you settle on a file.
 
 **For the experts: only as an experiment.**
 
@@ -504,11 +526,13 @@ Keeping the first layers' experts longer doesn't help: they rarely use the same 
 
 ### 6.2 Short prompts
 
-**A continuing chat waits about 1 s per turn** [card]. Each turn reads only the last answer and the new message: about 270 tokens took 1.0 s until the first word, 521 took 1.2 s. The 3.0 to 4.8 s in an earlier test came from requests that shared a 60K start and then differed. **These chats had at most 1,607 tokens,** so the same in a long chat is still open.
+**A continuing chat waits about 1 s per turn** [card]. Each turn reads only the last answer and the new message: about 270 tokens took 1.0 s until the first word, 521 took 1.2 s. The 3.0 to 4.8 s in an earlier test came from requests that shared a 60K start and then differed. These chats had at most 1,607 tokens.
+
+**In a long chat it's the same** [card]: with a history of 64,000 tokens, five turns read only their 21 to 148 new tokens and answered after 0.28 to 1.11 s. Reading the document at the start took 51 s. Longer turns weren't tested there.
 
 **What the code does now** [code]: from 2,048 tokens on, it copies all experts of the next layer while the GPU computes the current one. Below that, a layer first chooses its experts, and the missing ones are copied while the rest of the layer runs.
 
-1. **Repeat the test in a chat of 60K or more.** Note `prompt_n` and the wait for each turn. For turns of 256, 512, 1,024 and 2,048 tokens, also log how many different experts each layer uses, and how long the GPU waits.
+1. **Test longer turns in a chat of 60K or more,** as tool results cause them: 256, 512, 1,024 and 2,048 tokens. Note `prompt_n` and the wait, how many different experts each layer uses, and how long the GPU waits.
 2. **Find out why the last answer is read again** [idea]. The model has just written it. Perhaps the text that comes back differs from what it wrote, for example because the thinking sits in a field of its own. With long answers this would be the largest part of the wait.
 3. **Leave copying whole layers at 2,048 tokens and more** [card]. The PC's own build has a setting for the limit, `prefetch-prompt-min`. Where a lower limit took effect, the wait grew: from about 1.0 to 1.7–1.8 s for 265 tokens (limit 256), and from 1.2 to 1.7 s for 525 (limit 256 or 512).
 4. **Test `cpu-share=on` for short turns** (writing gets 36% slower with it [card]). Long prompts still copy ahead with it now. Prompts up to a limit run their experts on the CPU. A trial at the start picks that limit, so leave `tune` on for this test. With `tune=off`, all prompts of up to 512 tokens use the CPU.
@@ -577,7 +601,7 @@ Long prompts still empty the borrowed part of the cache. Refilling it early save
 - **Also worse:** short questions about well-known subjects (42 against 50 of 100) and knowledge questions (168 against 175 and 180 of 210).
 - **No loss visible:** SQL, science questions and competition math.
 
-**So use reviews and fact questions as your first alarm,** and coding tasks as the final check. **`task-test/` has 310 knowledge and fact questions with a script** that asks, scores and compares, and can be stopped at any time. Plan two rounds: with one, the API already looked different from itself. **Use the nights for the FITQ files.** The preselection gave identical answers to all 127 questions that both runs reached, as an exact method should, so it needs no second round.
+**So use reviews and fact questions as your first alarm,** and coding tasks as the final check. **`task-test/` has 310 knowledge and fact questions with a script** that asks, scores and compares, and can be stopped at any time. Plan two rounds: with one, the API already looked different from itself. **Both FITQ files have passed it** (5.8). The preselection gave identical answers to all 127 questions that both runs reached, as an exact method should, so it needs no second round.
 
 **Never wait for "significant" with more and more data.** Fix the amount first, look once.
 
@@ -649,7 +673,8 @@ On the Mac, 3% more cache halved the writing speed. We went through five wrong e
 | Skipping zero inputs in shared and dense matrices | +1.1%, about 250 MiB, other texts |
 | Preselection with FITQ or with the draft head | no gain |
 | Copying whole layers below 2,048 tokens | nearly twice the wait |
-| Larger `--spec-draft-n-ubatch` (2,048 or 4,096) | with the cache set to 4,096 MiB: the draft head reads 25–28% faster, but then only one layer fits ahead, so slower overall. Not tested with an open cache size |
+| Larger `--spec-draft-n-ubatch` (2,048 or 4,096) | with the cache set to 4,096 MiB: the draft head reads 25–28% faster, but then only one layer fits ahead, so slower overall. With an open size hardly any difference: reading +1%, writing −1 to −2% |
+| Overflow fallback for the preselection on the CPU | correct, but 1.67 s per word |
 | Draft head without its own pass over the prompt | accepted drafts fall from 90% to 35–48%, writing 25% slower |
 | Leaving the draft head out of the memory plan | the draft model doesn't load |
 | `cpu-share=on` | writing 36% slower |
@@ -704,14 +729,14 @@ Results that depend on the balance between link and GPU can turn out differently
 
 | Step | Done when | Stop or change course if |
 |---|---|---|
-| 1. Resizable BAR, unmodified `0896688` | it starts: yes [card]. Open: `replay` is on in the start log, tests pass | it crashes with Resizable BAR on: open an issue, use `replay=off` for now |
+| 1. Resizable BAR, unmodified `0896688` | it starts, and `replay` works [card]. Open: reveries' own tests pass | it crashes with Resizable BAR on: open an issue, use `replay=off` for now |
 | 2. Baseline, with and without the draft head | three starts within 4% | `evicted_ms` keeps growing, or the link is under 24 GB/s |
-| 3. A 5-bit FITQ file, then with the draft head and the cache size left open | speed and quality rule: passed [card]. Open: `task-test/` (two nights), then reviews | it fails: go back to the 8-bit file |
-| 4. Preselection for the output layer | done [card]: correct, +4.3% with 8 bits and no draft head | leave it off with FITQ or drafts |
+| 3. FITQ files with the draft head, cache size left open | speed, quality rule and 310 questions: passed [card]. Open: 4 bits with the draft head and long prompts, then code reviews | reviews get worse: take the next larger file |
+| 4. Preselection for the output layer | done [card]: correct, +4.3% with 8 bits and no draft head | leave it off with FITQ or drafts; no 2-bit copy |
 | 5. Print misses and waits per layer | you know the wait per pass | under 2 ms: skip the guessing |
-| 6. Delta net: quality test, then the version with hints | passes the quality rule, with accepted and rejected drafts | the block kernel is out: slower with 24 heads [card] |
+| 6. Delta net | the patch passes the quality rule and works with `replay` [card]. Open: the version with hints, with accepted and rejected drafts | the block kernel is out: slower with 24 heads [card] |
 | 7. Skipping zero inputs | done [card]: 0.28 ms per word, dropped | |
-| 8. Short turns | 1.0–1.2 s per turn in short chats [card]. Open: a chat of 60K or more | the GPU hardly waits |
+| 8. Short turns | 0.3–1.1 s for up to 148 new tokens in a chat of 64K [card]. Open: turns of 256 to 2,048 tokens there | the GPU hardly waits |
 | 9. Experts while reading | you know what limits them | memory traffic explains nearly all of the time |
 | 10. 3-bit experts | a decision, with reviews and fact questions tested | the cache splits up and writing isn't faster |
 
@@ -723,13 +748,13 @@ Results that depend on the balance between link and GPU can turn out differently
 
 - The line `same as: --io-engine ...` and the link speed from the start log
 - Whether a native build with ROCm 7.2.1 is as fast as the image
-- How many tokens a long chat reads again per turn, and how long that takes
-- Reading speed with FITQ, the draft head, 262,144 tokens of context and the cache size left open
-- Reviews and fact questions with the 5-bit and 4-bit files
+- How long a turn of 256 to 2,048 tokens takes in a long chat
+- Writing speed of the 4-bit file with the draft head and long prompts
+- Code reviews with the 5-bit and 4-bit files
 
 **Not verified:**
 
 - All gains marked [calc] scale the author's figures or count bytes. Real kernels don't always reach the full bandwidth.
-- The PC's results come from its log. I read the log and the patch, but didn't repeat anything.
+- The PC's results come from its log. I read the log and the first patch, but didn't repeat anything. The answers to the 310 questions aren't on the branch, so I couldn't recompute that table.
 - Whether 3-bit files really load in reveries.
 - The commands come from the source and the README. I didn't run them.

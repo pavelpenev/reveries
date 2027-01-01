@@ -2,6 +2,41 @@
 
 Marks: [card] measured by the PC, [code] read in the source, [Mac] measured here, [calc] arithmetic, [inference] follows from the figures but wasn't tested.
 
+## Third review: commits `780ff88` to `4a2cc97`, 2027-01-01
+
+Read: the new parts of REPORT.md, DRAFT-PREFILL.md and LOG.md, FALLBACK-FITQ-TEST.md and PRESELECT-FALLBACK-DESIGN.md. Not read: `preselect-fallback-cap-experiment.patch`. Nothing was run on the card. The raw answers to the 310 questions aren't on the branch, so that table isn't recomputed.
+
+### Decisions
+
+| Topic | Result [card] | Decision |
+|---|---|---|
+| FITQ files, 310 questions, two rounds | 5 bits −1.6 points (range −3.7 to +0.3), 4 bits −0.6 (−2.7 to +1.6) | both good enough. Facts alone are unclear, so code reviews come next |
+| Cache size left open with the draft head, 262,144 tokens | two layers ahead, reading 5–8% slower than without the draft head | keep it open |
+| `--spec-draft-n-ubatch` 512 or 4,096 with an open cache | within 1–2% | keep 512 |
+| Chat with a history of 64,000 tokens | 21 to 148 new tokens per turn, 0.28 to 1.11 s | good. Longer turns are still open |
+| Delta net patch | quality test passed, `replay` works and brings 11% | keep the patch |
+| Overflow fallback | correct in the forced test, 1.67 s per word | nothing to build on it, see point 1 |
+
+**The order from the second review is done,** except for the conditional point 3. That one isn't needed: the 8-bit file without the draft head is no longer the setup to beat.
+
+### What I'd correct
+
+1. **Stop the work on the 2-bit copy and on `LLAMA_PRESELECT_CAP`.** It could bring about 3.5% with the 5-bit file, and only without the draft head [calc]. The draft head brings 13 to 29% with the same file [card], and with it the preselection saves nothing. So even a perfect 2-bit copy doesn't help the fastest setup. Keep the patch as a record, and leave the untested part untested.
+2. **My upper limit of about 3,160 MiB for the cache was calculated for 8-bit weights.** With the 5-bit file the engine picked 4,624 MiB at the same context. The guide is corrected.
+3. **The older table with the smaller slowdowns (6.6 / 4.4 / 3.8%) stays unexplained.** The figures with batches of 4,096 are similar (7.2 / 4.4 / 4.4%), but build, weights and context were different. It no longer matters, because the setup to use is measured now.
+4. **Which patch is in the image `deltanet-c8db26f`?** That commit isn't in the fork. Compare its `delta-net.patch` with the one in `9060xt/delta-net/`. If they differ, repeat steps 3 and 4 with the current one.
+5. **The 11% are `replay` on against off, not the patch against the engine without it.** With `replay` at its default, the patch itself brought 2 to 3% in writing (block B4, 2026-12-30).
+6. **A small one:** FALLBACK-FITQ-TEST.md is dated 2026-01-01 and should say 2027.
+
+### Order I would follow
+
+1. **FITQ with 4 bits and the draft head,** against 5 bits: the same test as `review2-opencache` (writing and reading at 8K, 32K and 64K, cache size open, batches of 512). In the short-prompt test it wrote 61.9 against 55.7 tok/s.
+2. **Code reviews with 4, 5 and 8 bits.** They reacted most to lost accuracy on the Mac. Write down the pull requests, the scoring and the rule before the first run, and run each file twice.
+3. **Turns of 256, 512, 1,024 and 2,048 new tokens in a chat of 60K or more:** `prompt_n`, the wait, and the experts per layer.
+4. **Misses and waits per layer while writing** (guide, section 6.1).
+
+---
+
 ## Second review: commits `f4bfb4e` and `dff0ca5`, 2026-12-31
 
 Read: REPORT.md, DRAFT-PREFILL.md, ZEROSKIP-DESIGN.md, the new part of LOG.md, and from `preselect-m3a.patch` the sampler check, the check mode and the margin. Not read: `zeroskip-experiment.patch`. Nothing was run on the card.

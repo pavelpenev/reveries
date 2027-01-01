@@ -1,11 +1,11 @@
 # Nano's delta net on the RX 9060 XT
 
-Updated 2026-12-31 for reveries `0896688` (llama.cpp b13449). For the agent that works on reveries on the PC. It belongs to section 5.2 of `../GUIDE.md`.
+Updated 2027-01-01 for reveries `0896688` (llama.cpp b13449). For the agent that works on reveries on the PC. It belongs to section 5.2 of `../GUIDE.md`.
 
-**Where things stand:** our patch runs on the card. It reads 6.7% and writes 2.5% faster [card]. It applies to `0896688` without changes, and the kernel tests pass there [card]. Two things are still open:
+**Where things stand:** our patch runs on the card. It reads 6.7% and writes 2.5% faster [card]. It applies to `0896688` without changes, and the kernel tests pass there [card]. The two open questions are answered [card, 2027-01-01]:
 
-1. Is the quality the same? The first test couldn't show a loss (step 3).
-2. Do its kernels work with `replay`, the new way of starting kernels? By the code they do (step 4).
+1. **The quality is the same** within our limit (step 3).
+2. **Its kernels work with `replay`**, and writing is 11% faster that way (step 4).
 
 **Settled:** llama.cpp's block kernel is slower for Nano (step 5).
 
@@ -13,7 +13,7 @@ How sure each statement is:
 
 | Mark | Meaning |
 |---|---|
-| [card] | measured on the RX 9060 XT: our pull request 30, and the PC's log up to 2026-12-31 |
+| [card] | measured on the RX 9060 XT: our pull request 30, and the PC's log up to 2027-01-01 |
 | [Mac] | measured on an M5 Pro |
 | [offline] | compiled for gfx1200 with clang 22, or run in a CPU emulator of the real kernel source |
 | [calc] | calculated |
@@ -94,7 +94,21 @@ card/where.sh /path/to/models model.gguf
 
 ## Step 3: Is the quality the same?
 
-**This is still open.** The pull request compared a perplexity of 1.0525 with 1.0527 on 9,000 words. A perplexity that close to 1 means that the model could predict nearly every word. Such a text can hardly show a loss.
+**Passed** [card, 2027-01-01], on 72,000 tokens with a perplexity of 14:
+
+| Mode | Loss, nats per token | 95% range | Same best word |
+|---|---:|---:|---:|
+| noise (old build, other batch size) | 0.0000 | 0.0000 to 0.0000 | 99.99% |
+| native | 0.0000 | 0.0000 to 0.0000 | 99.99% |
+| **skip**, the default | +0.0002 | −0.0011 to +0.0016 | 96.6% |
+| joined | −0.0002 | −0.0016 to +0.0013 | 96.6% |
+
+- Skip and joined pick another best word in 3.4% of the places, but lose nothing on average.
+- The image was built from commit `c8db26f`, which isn't in the fork. **Check once that it contains the same `delta-net.patch` as this folder.**
+
+**Why the test was needed:** the pull request compared a perplexity of 1.0525 with 1.0527 on 9,000 words. A perplexity that close to 1 means that the model could predict nearly every word. Such a text can hardly show a loss.
+
+To repeat it after a change:
 
 ```bash
 card/quality.sh /path/to/models model.gguf text.txt /path/to/work
@@ -109,9 +123,14 @@ card/quality.sh /path/to/models model.gguf text.txt /path/to/work
 
 ## Step 4: Does it work with `replay`?
 
-`replay` records the kernels of a graph and starts them all at once. **By the code and the compiled kernels, ours can be recorded:** they use no stack, and the number of replayed drafts is read from GPU memory, so it may change between passes. Nobody has seen it on the card yet, and no existing test checks it [open].
+**Yes** [card, 2027-01-01]:
 
-**Compare the same run with and without `replay`** [not run]:
+- **Without drafts:** the saved scores are the same bit by bit with and without `replay` (8 chunks of 4,096 tokens).
+- **With the draft head and the 5-bit file:** three answers of 256 tokens are identical, and writing is **11% faster** with `replay` (71.2 against 63.9 tok/s, medians).
+
+`replay` records the kernels of a graph and starts them all at once. Ours use no stack, and the number of replayed drafts is read from GPU memory, so it may change between passes.
+
+**To repeat the comparison:**
 
 ```bash
 for r in on off; do
@@ -194,8 +213,8 @@ In µs per layer [Mac]. They are not a forecast: most of the Mac's gain beyond t
 
 ## Not checked
 
-- The speeds from pull request 30 are from an older version. With `0896688` the kernel tests have run on the card, but not the quality test (step 3).
-- The Docker build and the commands in steps 4 to 6, on the PC.
+- The reading speed from pull request 30 is from an older version. With `0896688`, the 5-bit file and the draft head, the patched image wrote 2 to 3% faster than the unpatched one [card, 2026-12-30]. Step 6 hasn't been run.
+- The commands in steps 5 and 6, on the PC.
 - Two GPUs.
 
 **Upstream:** our pull request 30 was closed without merging; the reasons are in section 11 of the main guide. The part for non-square states comes from the open llama.cpp pull request #32765. llama.cpp wants AI use disclosed in pull requests. Ask the user before you open one.

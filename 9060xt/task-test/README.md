@@ -9,6 +9,8 @@ Shows whether the smaller fixed weights (5-bit and 4-bit FITQ) cost knowledge. T
 
 `tasktest.py` needs Python 3.9 or newer and no packages. It only talks to the server on this PC. Its scoring gave the same result as our own for all 930 answers we recorded.
 
+**Done on 2027-01-01, two rounds:** both FITQ files are good enough by the rule below. The results are in section 5.8 of `../GUIDE.md`. What follows is for repeating it with another file.
+
 ## Run it
 
 1. **Copy this folder out of the repository**, for example to `~/opt/nemochonk/task-test`, so that switching branches doesn't touch the results.
